@@ -9,7 +9,7 @@ const busyMessage = 'Another QDP save or sync is running. Your changes have not 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
 function setup({count = 1, failKey = '', ingestErrors = [], unmatched = false, flyerReadOnly = false,
-  omitFlyer = false, descriptionRequests = [], extraFields = [], proposalFields = {}} = {}) {
+  paged = false, omitFlyer = false, descriptionRequests = [], extraFields = [], proposalFields = {}} = {}) {
   class Element {
     constructor(tag) {
       Object.assign(this, {tag, children: [], listeners: {}, value: '', attributes: {}, checked: false,
@@ -63,7 +63,11 @@ function setup({count = 1, failKey = '', ingestErrors = [], unmatched = false, f
       message,
       request: async (action, body = {}) => {
         requests.push({action, body: JSON.parse(JSON.stringify(body))});
-        if (action === 'admin.backfill.bootstrap') return structuredClone(records);
+        if (action === 'admin.backfill.bootstrap') {
+          if(!paged)return structuredClone(records);
+          const offset=body.offset||0,limit=body.limit||500,items=records.items.slice(offset,offset+limit);
+          return structuredClone({...records,items,total:records.items.length,nextOffset:offset+items.length<records.items.length?offset+items.length:null});
+        }
         if (action === 'admin.backfill.find') return {events: [Object.values(records.targets).at(-1)]};
         if (action === 'admin.backfill.ingest') {
           const error = ingestErrors.shift();
@@ -350,4 +354,14 @@ test('a draft import keeps a queued manual description on the same event', async
   assert.match(h.get('DraftIssues').childNodes[0].textContent, /conflicts with edits queued for the same event/);
   assert.equal(h.find(n => n.tag === 'textarea')[0].value, 'My unsaved description.');
   assert.equal(h.requests.length, 1);
+});
+
+test('Backfill exposes the first editable page before fetching later proposals and global filters cover all pages', async()=>{
+  const h=setup({count:75,paged:true});await settle();
+  assert.equal(h.find(n=>n.tag==='article').length,15);
+  assert.deepEqual(h.requests.map(r=>r.body.offset),[0]);assert.equal(h.requests[0].body.limit,15);
+  await h.get('Next').emit('click');await settle();
+  assert.deepEqual(h.requests.map(r=>r.body.offset),[0,15]);
+  h.get('State').value='queued';await h.get('State').emit('change');await settle();
+  assert.deepEqual(h.requests.map(r=>r.body.offset),[0,15,60]);assert.equal(h.find(n=>n.tag==='article').length,0);
 });

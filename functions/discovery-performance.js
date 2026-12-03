@@ -108,7 +108,7 @@ export async function matchFacts(db, body) {
   }
   const wanted=head.index.filter(entry=>dates.has(entry.date)||eventIds.has(entry.id.toUpperCase())||aliases.has(entry.sourceKey.replace(/^qdp-discovery:v1:/,''))||entry.sources.some(s=>sources.has(s)));
   const items=await db.prepare(`SELECT DISTINCT i.* FROM discovery_items i LEFT JOIN discovery_aliases a ON a.item_id=i.id
-    WHERE (i.date IN (SELECT value FROM json_each(?)) OR json_extract(i.edits,'$.fields.StartDate') IN (SELECT value FROM json_each(?))) OR a.alias IN (SELECT value FROM json_each(?))
+    WHERE (i.date IN (SELECT value FROM json_each(?)) OR COALESCE(json_extract(i.edits,'$.effectiveDate'),json_extract(i.edits,'$.fields.StartDate'),json_extract(i.data,'$.fields.StartDate')) IN (SELECT value FROM json_each(?))) OR a.alias IN (SELECT value FROM json_each(?))
     OR upper(json_extract(i.data,'$.eventId')) IN (SELECT value FROM json_each(?))
     OR EXISTS(SELECT 1 FROM json_each(json_array(json_extract(i.data,'$.sourceUrl'),json_extract(i.data,'$.fields.Instagram_URL'),json_extract(i.data,'$.fields.Event_URL'))) s
       JOIN json_each(?) urls ON rtrim(s.value,'/')=rtrim(urls.value,'/'))`)
@@ -130,14 +130,27 @@ export async function matchFacts(db, body) {
     for(const alias of refs.venueAliases||[])if(normalized(alias.key)===key)matches.add(alias.id);
     return matches.size===1?[...matches][0]:key;
   };
-  const comparisons=body.facts.map((fact,factIndex)=>({factIndex,datedComparisonComplete:Boolean(fact.date||fact.eventId),
-    potentialMatches:wanted.filter(entry=>eventIds.has(entry.id.toUpperCase())||
-      entry.sources.some(source=>(fact.sources||[]).some(url=>sourceReference(url)===source))||
-      (fact.date===entry.date && normalized(fact.title)===normalized(entry.title) &&
-       venueKey(fact.location,fact.venueId)===venueKey(entry.location,entry.venueId)))
-      .map(entry=>({kind:entry.kind,id:entry.id,reason:entry.date===fact.date?'same edition or stable source':'stable source with changed date',potentialCorrection:entry.kind!=='intake'}))}));
+  // Apps Script returns local midnights with an offset; timeMax is exclusive.
+  const startDay=head.window?.timeMin?.slice(0,10), endDay=head.window?.timeMax?.slice(0,10);
+  const comparisons=body.facts.map((fact,factIndex)=>{
+    const id=String(fact.eventId||'').toUpperCase(), ownSources=new Set((fact.sources||[]).map(sourceReference).filter(Boolean));
+    const ownAliases=new Set(fact.aliases||[]), title=normalized(fact.title), venue=venueKey(fact.location,fact.venueId);
+    const potentialMatches=[];
+    let idResolved=false;
+    for(const entry of wanted) {
+      let reason;
+      if(id && entry.kind==='events' && entry.id.toUpperCase()===id) {reason='event ID';idResolved=true;}
+      else if(ownAliases.has(entry.sourceKey.replace(/^qdp-discovery:v1:/,''))) reason='edition alias';
+      else if(entry.sources.some(source=>ownSources.has(source))) reason='shared source';
+      else if(fact.date && fact.date===entry.date && title && title===normalized(entry.title) && venue && venue===venueKey(entry.location,entry.venueId)) reason='same date, title and venue';
+      if(reason) potentialMatches.push({kind:entry.kind,id:entry.id,reason,potentialCorrection:entry.kind!=='intake'});
+    }
+    const calendarCovered=Boolean(fact.date && startDay && endDay && fact.date>=startDay && fact.date<endDay);
+    return {factIndex,factKey:fact.factKey??factIndex,datedComparisonComplete:id?idResolved:calendarCovered,
+      coverage:{events:true,intake:true,calendar:calendarCovered,explicitIdResolved:id?idResolved:null},potentialMatches};
+  });
   return {inboxVersion:1,readAt:head.readAt,window:head.window,...selected,references:refs,items:items.results.map(record),comparisons,
-    matchingComplete:body.facts.every(f=>Boolean(f.date||f.eventId)),
+    matchingComplete:comparisons.every(c=>c.datedComparisonComplete),
     note:'All records on supplied edition dates plus stable-source/ID matches. Resolve uncertain dates, rooms and aliases before claiming absence.'};
 }
 function frameIdentity(body) {
@@ -149,6 +162,24 @@ function frameSource(source) {
     (source.kind!=='image'&&(!Number.isFinite(source.seconds)||source.seconds<0||source.seconds>10800))) throw new Error('A visually verified Instagram video frame and timestamp are required.');
   const postUrl='https://www.instagram.com/p/'+sourceReference(source.postUrl).slice(3)+'/';
   return source.kind==='image'?{postUrl,kind:'image',verified:true}:{postUrl,seconds:source.seconds,verified:true};
+}
+// Sweep one run per hour in root-key order, including finished runs. Collection
+// receipts live outside these five namespaces. Keep current parts and a seven-day
+// window for in-flight writers/readers; compare against the root in the DELETE.
+async function sweepJournal(db,currentPrefix) {
+  const marker='journal-gc:cursor',prior=await meta(db,marker),stamp=Date.now();
+  if(prior?.value?.at>stamp-3600000)return;
+  const after=prior?.value?.key||'pipeline:';
+  const find=after=>db.prepare("SELECT key FROM discovery_meta WHERE key>? AND key<'pipeline;' AND key LIKE '%:state:0' ORDER BY key LIMIT 1").bind(after).first();
+  const picked=await find(after)||await find('pipeline:'),root=picked?.key||currentPrefix+'state:0',prefix=root.slice(0,-7);
+  await setMeta(db,marker,{key:root,at:stamp},prior?.version||0);
+  await db.prepare(`DELETE FROM discovery_meta WHERE key IN (
+    SELECT p.key FROM discovery_meta p JOIN json_each('["inputs","media","review","venues","metrics"]') s
+      ON p.key GLOB (?1||s.value||':[0-9]*') AND substr(p.key,length(?1||s.value||':')+1) NOT GLOB '*[^0-9]*'
+    WHERE p.key>=?1 AND p.key<?2 AND p.updated_at<?3 AND NOT EXISTS (
+      SELECT 1 FROM discovery_meta r,json_each(r.value,'$.manifest') section,json_each(section.value,'$.parts') part
+      WHERE r.key=?4 AND p.key=?1||part.value) LIMIT 100)`)
+    .bind(prefix,prefix+'\uffff',new Date(stamp-7*86400000).toISOString(),root).run();
 }
 export async function performanceAction(db, action, body, apps) {
   if(action.startsWith('flyers.image.')){body={...body,kind:'image',...(body.source?{source:{...body.source,kind:'image'}}:{})};action=action.replace('flyers.image.','flyers.frame.');}
@@ -187,20 +218,37 @@ export async function performanceAction(db, action, body, apps) {
     if(!validRun(body.runId)) throw new Error('Invalid pipeline run.');
     const prefix='pipeline:'+body.runId+':';
     if(action==='work.read') {
-      const root=await meta(db,prefix+'state:0');
+      let root;
+      if(body.format===2 && body.statusOnly===true){
+        const r=await db.prepare(`SELECT version,json_object('phase',json_extract(value,'$.state.phase'),'collection',json_extract(value,'$.state.collection'),
+          'coverage',json_extract(value,'$.state.coverage'),'deliveredCount',(SELECT count(*) FROM json_each(discovery_meta.value,'$.state.progress.delivered'))) AS state,
+          json_extract(value,'$.manifest.metrics') AS metrics FROM discovery_meta WHERE key=?`).bind(prefix+'state:0').first();
+        root=r?{version:r.version,value:{state:JSON.parse(r.state),manifest:r.metrics?{metrics:JSON.parse(r.metrics)}:{}}}:null;
+      } else root=await meta(db,prefix+'state:0');
       if(body.sections&&(!Array.isArray(body.sections)||body.sections.some(s=>!['inputs','media','review','venues','metrics'].includes(s))))throw new Error('Invalid pipeline section filter.');
       const keys=root?Object.entries(root.value.manifest||{}).filter(([section])=>!body.sections||body.sections.includes(section)).flatMap(([,section])=>section.parts).map(key=>prefix+key):[];
-      const rows=keys.length?await db.prepare('SELECT key,value,version FROM discovery_meta WHERE key IN (SELECT value FROM json_each(?))').bind(JSON.stringify(keys)).all():{results:[]};
-      const allKeys=await db.prepare('SELECT key FROM discovery_meta WHERE key>=? AND key<?').bind(prefix,prefix+'\uffff').all();
-      const nextIndexes={};for(const row of allKeys.results){const [section,index]=row.key.slice(prefix.length).split(':');nextIndexes[section]=Math.max(nextIndexes[section]||0,Number(index)+1);}
+      const modern=body.format===2, offset=Math.max(0,Math.floor(Number(body.offset)||0)), page=modern?keys.slice(offset,offset+8):keys;
+      if(body.rootVersion!=null && body.rootVersion!==(root?.version||0))throw new Error('Pipeline revision changed while reading. Retry this phase.');
+      const rows=page.length?await db.prepare('SELECT key,value,version FROM discovery_meta WHERE key IN (SELECT value FROM json_each(?))').bind(JSON.stringify(page)).all():{results:[]};
       const records=rows.results.map(r=>({key:r.key.slice(prefix.length),value:JSON.parse(r.value),version:r.version}));
-      if(root)records.push({key:'state:0',...root});
+      if(root&&!offset)records.push({key:'state:0',...root});
+      if(modern)return {records,rootVersion:root?.version||0,nextOffset:offset+page.length<keys.length?offset+page.length:null};
+      const allKeys=await db.prepare('SELECT key FROM discovery_meta WHERE key>=? AND key<?').bind(prefix,prefix+'\uffff').all();
+      const nextIndexes={};for(const row of allKeys.results){const [section,index]=row.key.slice(prefix.length).split(':');if(/^\d+$/.test(index))nextIndexes[section]=Math.max(nextIndexes[section]||0,Number(index)+1);}
       return {records,nextIndexes};
     }
-    if(!/^(state|inputs|media|review|venues|metrics):\d{1,3}$/.test(body.key||'')) throw new Error('Invalid pipeline section.');
+    const isRoot=body.key==='state:0';
+    if(!isRoot&&!/^(inputs|media|review|venues|metrics):\d{1,12}$/.test(body.key||''))throw new Error('Invalid pipeline section.');
     const previous=await meta(db,prefix+body.key);
-    if(previous && previous.version===body.version+1 && JSON.stringify(previous.value)===JSON.stringify(body.value))return {version:previous.version,recovered:true};
-    return setMeta(db,prefix+body.key,body.value,body.version);
+    if(previous && previous.version===body.version+1 && JSON.stringify(previous.value)===JSON.stringify(body.value)){
+      // Reused uncommitted chunks are active again and must not age out mid-save.
+      if(!isRoot&&body.format===2)await db.prepare('UPDATE discovery_meta SET updated_at=? WHERE key=?').bind(now(),prefix+body.key).run();
+      return {version:previous.version,recovered:true};
+    }
+    if(!isRoot && previous && body.format===2 && body.version===0)return {occupied:true};
+    const saved=await setMeta(db,prefix+body.key,body.value,body.version);
+    if(isRoot && body.format===2) {try {await sweepJournal(db,prefix);}catch{/* Cleanup never invalidates a committed checkpoint. */}}
+    return saved;
   }
   if(action==='venues.read'||action==='venues.save') {
     if(!['vals','dolphin','wow','searches'].includes(body.source)) throw new Error('Choose an authorized free discovery source.');

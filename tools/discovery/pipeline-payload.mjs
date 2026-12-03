@@ -41,7 +41,7 @@ export async function recoveryPayload(review,snapshot) {
         const discovery=await discoveryIdentity(fields,'correction','flyer-recovery|'+eventId+'|'+selection.visualId);
         items.push({...common,fields,kind:'correction',eventId,baseline,changes:{flyer:''},discovery,listingUrl:current.listingUrl||'https://queerdancephilly.com/?event='+encodeURIComponent(eventId)});
       } else if(!['ready','imported','existing'].includes(current.status)) {
-        items.push({...common,kind:'event',...(common.date?{discovery:{...current.discovery,date:common.date}}:{_preservationId:current.id}),changes:current.changes||{}});
+        items.push({...common,kind:'event',discovery:current.discovery,recoveryFor:current.id,_preservationId:current.id,changes:{}});
       }
     }
   }
@@ -74,6 +74,8 @@ export async function pipelinePayload(review,snapshot) {
     if(matches.length>1) throw new Error('Multiple pending editions match. Resolve the identity before delivery.');
     if(matches.length===1) {
       const prior=matches[0].discovery;
+      if(prior.date)item.date=prior.date;
+      else item.continueUndated=matches[0].id;
       item.discovery={...prior,aliases:[...new Set([...prior.aliases,...(item.discovery?.aliases||[])])].slice(0,8)};
     }
   }

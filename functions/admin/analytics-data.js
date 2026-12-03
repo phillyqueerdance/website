@@ -1,5 +1,5 @@
 import { verifyAccess } from "./api.js";
-import { configured, dateRange, readAnalytics, readEventBreakdown, validEntityId, smallJson, json } from "../qdp-analytics.js";
+import { configured, dateRange, readAnalytics, readAnalyticsSummary, readEventBreakdown, validEntityId, smallJson, json } from "../qdp-analytics.js";
 
 export async function onRequestGet(context) {
   try { await verifyAccess(context); } catch { return json({ error: "Sign in to QDP Admin again." }, 403); }
@@ -8,15 +8,16 @@ export async function onRequestGet(context) {
   catch (error) { return json({ error: error.message }, 400); }
   const eventId = new URL(context.request.url).searchParams.get("event") || "";
   if (eventId && !validEntityId(eventId)) return json({ error: "Invalid event ID." }, 400);
+  const summary = !eventId && new URL(context.request.url).searchParams.get("summary")==="1";
   const cache = typeof caches === "undefined" ? null : caches.default;
   // Keep the cache key under the same Access-protected path as the API.
-  const key = new Request(new URL(`/admin/analytics-data?cache=v1&from=${range.start}&to=${range.end}&event=${eventId}`, context.request.url));
+  const key = new Request(new URL(`/admin/analytics-data?cache=v1&from=${range.start}&to=${range.end}&event=${eventId}${summary?"&summary=1":""}`, context.request.url));
   const cached = await cache?.match(key);
   if (cached && !new URL(context.request.url).searchParams.has("refresh")) {
     return json(await cached.json());
   }
   try {
-    const payload = eventId ? await readEventBreakdown(context.env, range, eventId) : await readAnalytics(context.env, range);
+    const payload = eventId ? await readEventBreakdown(context.env, range, eventId) : summary ? await readAnalyticsSummary(context.env,range) : await readAnalytics(context.env, range);
     if (payload.configured && cache) context.waitUntil(cache.put(key, json(payload, 200, "public, max-age=300")));
     return json(payload);
   } catch {

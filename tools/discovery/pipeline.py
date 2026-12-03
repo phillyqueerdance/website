@@ -87,14 +87,24 @@ class Pipeline:
             stages = self.metrics['stagesSeconds']
             stages[name] = stages.get(name, 0) + time.monotonic() - started
 
-    def load(self):
-        response = self.api('work.read', {'runId': self.run_id})
-        self.records = {r['key']: r for r in response['records']}
-        self.next_indexes = response.get('nextIndexes', {})
+    def work_records(self, run_id, sections=None, status_only=False):
+        body = {'runId': run_id, 'format': 2}
+        if status_only: body['statusOnly'] = True
+        if sections is not None: body['sections'] = list(sections)
+        records = {}
+        while True:
+            response = self.api('work.read', body)
+            records.update((r['key'], r) for r in response['records'])
+            if response.get('nextOffset') is None: return records
+            body.update(offset=response['nextOffset'], rootVersion=response['rootVersion'])
+
+    def load(self, sections=None, status_only=False):
+        self.records = self.work_records(self.run_id, sections, status_only)
         root = self.records.get('state:0')
         if root:
             self.state = root['value']['state']; self.manifest = root['value']['manifest']
             for section, info in self.manifest.items():
+                if sections is not None and section not in sections: continue
                 content = ''.join(self.records[key]['value'] for key in info['parts'])
                 if hashlib.sha256(content.encode()).hexdigest() != info['sha256']:
                     raise RuntimeError('Durable pipeline checkpoint is incomplete; do not start another collection.')
@@ -108,7 +118,9 @@ class Pipeline:
 
     def save(self):
         self.data['metrics'] = self.metrics
-        write_json(self.directory / 'checkpoint.json', {'state': self.state, 'data': self.data})
+        # Remote manifest is authoritative. Do not replace a full local mirror with a partial one.
+        if set(self.manifest) <= set(self.data):
+            write_json(self.directory / 'checkpoint.json', {'state': self.state, 'data': self.data})
         manifest = dict(self.manifest)
         for section, value in self.data.items():
             content = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
@@ -116,16 +128,17 @@ class Pipeline:
             if manifest.get(section, {}).get('sha256') == sha:
                 continue
             # New numbered parts never overwrite the last committed generation.
-            index = max(self.next_indexes.get(section, 0), max([int(k.split(':')[1]) for k in self.records if k.startswith(section + ':')] or [-1]) + 1)
+            index = max(manifest.get(section, {}).get('nextIndex', 0), max([int(k.split(':')[1]) for k in self.records if k.startswith(section + ':')] or [-1]) + 1)
             parts = []
             for part in chunks(content, 90000):
-                key = section + ':' + str(index); index += 1
-                saved = self.api('work.save', {'runId': self.run_id, 'key': key, 'value': part, 'version': 0})
+                while True:
+                    key = section + ':' + str(index); index += 1
+                    saved = self.api('work.save', {'runId': self.run_id, 'key': key, 'value': part, 'version': 0, 'format': 2})
+                    if not saved.get('occupied'): break
                 self.records[key] = {'key': key, 'value': part, 'version': saved['version']}; parts.append(key)
-            self.next_indexes[section] = index
-            manifest[section] = {'sha256': sha, 'parts': parts}
+            manifest[section] = {'sha256': sha, 'parts': parts, 'nextIndex': index}
         value = {'state': self.state, 'manifest': manifest}
-        result = self.api('work.save', {'runId': self.run_id, 'key': 'state:0', 'value': value,
+        result = self.api('work.save', {'runId': self.run_id, 'key': 'state:0', 'value': value, 'format': 2,
                                        'version': self.records.get('state:0', {}).get('version', 0)})
         self.records['state:0'] = {'key': 'state:0', 'value': value, 'version': result['version']}
         self.manifest = manifest
@@ -244,7 +257,7 @@ class Pipeline:
                 self.save()  # Claims survive interruption before free source retrieval.
             jobs = self.data['inputs']['flyerRecoveryJobs']
             recovered = recover_posts(jobs, posts, self.metrics,
-                prior_loader=lambda run_id: self.api('work.read', {'runId': run_id, 'sections': ['inputs']})['records'])
+                prior_loader=lambda run_id: list(self.work_records(run_id, ['inputs']).values()))
             new_keys = {post['key'] for post in new}
             for post in recovered:
                 if post['key'] in new_keys:
@@ -337,7 +350,7 @@ class Pipeline:
                 facts.append({'date': fields.get('StartDate') or item.get('date', ''), 'title': fields.get('Title (internal)', ''),
                     'location': fields.get('Location', ''), 'venueId': fields.get('VenueID', ''), 'sources': [job['sourceUrl']],
                     'eventId': item.get('result', {}).get('eventId') or item.get('eventId'), 'aliases': item.get('discovery', {}).get('aliases', [])})
-        return facts
+        return [dict(fact, factKey=index) for index, fact in enumerate(facts)]
 
     def match(self, review):
         self.data['review'] = review
@@ -532,10 +545,11 @@ class Pipeline:
         return self.report()
 
     def report(self):
+        collection=self.state.get('collection') or {}
         return {'reviewUrl': 'https://queerdancephilly.com/admin/discovery', 'phase': self.state['phase'],
-            'delivered': len(self.state['progress'].get('delivered', {})), 'coverage': self.state.get('coverage'), 'metrics': self.metrics,
-            'confirmedApifyUsd': self.state.get('collection', {}).get('confirmedActualUsd'),
-            'retainedReservationUsd': None if self.state.get('collection', {}).get('confirmedActualUsd') is not None else self.state.get('collection', {}).get('reservedUsd')}
+            'delivered': self.state.get('deliveredCount', len(self.state.get('progress', {}).get('delivered', {}))), 'coverage': self.state.get('coverage'), 'metrics': self.metrics,
+            'confirmedApifyUsd': collection.get('confirmedActualUsd'),
+            'retainedReservationUsd': None if collection.get('confirmedActualUsd') is not None else collection.get('reservedUsd')}
 
 
 def validate_visual_review(posts, media, review):
@@ -583,7 +597,12 @@ def facts_for(review):
 def merge_matches(snapshots):
     result = {'events': [], 'calendar': [], 'intake': [], 'items': [], 'references': {}, 'matchingComplete': True, 'comparisons': []}
     for snapshot in snapshots:
-        result['comparisons'] += snapshot.get('comparisons', [])
+        offset = len(result['comparisons'])
+        for comparison in snapshot.get('comparisons', []):
+            index = offset + comparison['factIndex']
+            result['comparisons'].append({**comparison, 'factIndex': index, 'factKey': comparison.get('factKey', index)})
+        if snapshot.get('window'):
+            result['window'] = snapshot['window']
         result['references'] = snapshot.get('references', {})
         result['matchingComplete'] &= snapshot.get('matchingComplete', False)
         for key in ('events','calendar','intake','items'):
@@ -607,7 +626,10 @@ def main():
     parser.add_argument('--reserve', action='store_true')
     args = parser.parse_args()
     connection = json.loads(Path(args.connection).read_text())
-    pipeline = Pipeline(connection, args.directory, args.run_id).load()
+    sections = {'status':['metrics'], 'begin':['metrics'], 'attach':['metrics'],
+                'prepare':['metrics','inputs'], 'evidence':['metrics','inputs','media','venues'],
+                'match':['metrics','inputs']}.get(args.phase)
+    pipeline = Pipeline(connection, args.directory, args.run_id).load(sections, status_only=args.phase=='status')
     value = json.loads(Path(args.input).read_text()) if args.input else None
     try:
         if args.phase == 'begin': result = pipeline.begin(args.reserve); pipeline.save()
@@ -620,7 +642,8 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
     except Exception as error:
         pipeline.state['lastError'] = {'phase': args.phase, 'error': str(error), 'at': NOW()}
-        try: pipeline.save()
+        try:
+            if args.phase != 'status': pipeline.save()
         except Exception: pass
         print(json.dumps({'error': str(error), 'runId': args.run_id, 'resumable': True}), file=sys.stderr)
         raise SystemExit(1)

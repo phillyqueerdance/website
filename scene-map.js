@@ -17,7 +17,7 @@ const PHOTO_WIDTHS = [320, 640, 1280];
 let captionMeasure;
 let directoryLoad;
 const BUBBLE_ARTWORK = {
-  "collective:QDP-001": { src: "/start-here-logo.png", scale: 1, replacesDisc: true },
+  "collective:QDP-001": { src: "/favicon.png", scale: 1, replacesDisc: true },
   "party:MELT-001": { src: "/melt-logo.png", scale: .73, innerBorder: true }
 };
 

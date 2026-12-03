@@ -1,5 +1,5 @@
 /**
- * QDP Discovery Review v7.4.35. Uses ArchiveReview.gs v7.4.26 for event fields.
+ * QDP Discovery Review v7.4.36. Uses ArchiveReview.gs for event fields.
  * Replace this file, keep Core.gs v7.4.31 or later, and update the EXISTING web-app
  * deployment. Uses the installed Imports.gs, scraper.gs and PublicData.gs.
  * No triggers, new permissions, or sync queue are installed by this file.
@@ -16,13 +16,14 @@ const QDP_INBOX_FIELD_KEYS_ = Object.freeze({
 function qdpInboxFieldKey_(field) { return QDP_INBOX_FIELD_KEYS_[field.label] || field.key; }
 
 function qdpInboxAdmin_(body) {
-  if (body.action === 'admin.discovery.snapshot') return qdpInboxSnapshot_(body);
+  if (body.action === 'admin.discovery.snapshot') return body.mode === 'listings' ? qdpInboxListings_(body.eventIds) : qdpInboxSnapshot_(body);
   if (body.action === 'admin.discovery.flyers') return qdpInboxFlyers_(body.items);
   if (body.action === 'admin.discovery.import') {
     if (body.phase === 'capabilities') return {importVersion: 2, batchSize: 20, optionalFlyer: true, optionalDetails: true};
     return qdpInboxImport_(body.items, body.phase);
   }
   if (body.action === 'admin.discovery.publish') {
+    if (body.publicationId) return qdpInboxPublishStep_(body.publicationId, body.step);
     return qdpWithWriteLock_(() => {
       // Recover lost creation receipts before Pull can mistake them for new
       // Calendar additions. This only reads Calendar; it never creates an event.
@@ -33,6 +34,69 @@ function qdpInboxAdmin_(body) {
     }, 20000, 'Match and publish Discovery Review imports');
   }
   throw new Error('Unknown Discovery Review action.');
+}
+
+// Record a completed phase before replying. A lost HTTP response can be retried
+// with the same batch and expected phase, including from another browser tab.
+function qdpInboxPublishStep_(id, expected) {
+  if (!/^[a-f0-9-]{36}$/.test(id) || !Number.isInteger(expected) || expected < 0 || expected > 3) throw new Error('Invalid publication receipt.');
+  return qdpWithWriteLock_(() => {
+    const props = PropertiesService.getScriptProperties(), prefix = 'QDP_INBOX_PUBLICATION_', key = prefix + id;
+    const previous = props.getProperty(key), state = previous ? JSON.parse(previous) : {step: 0};
+    if (state.step < expected) throw new Error('Publication receipt is missing an earlier phase.');
+    if (state.step === expected) {
+      const operations = [qdpInboxReconcileCalendarDrafts_, pullCalendarToSheet_Full, () => qdpLivePublish(false), qdpArchivePublish];
+      operations[expected]();
+      state.step++;
+      if (state.step === operations.length) state.publishedAt = nowISO();
+      props.setProperty(key, JSON.stringify(state));
+      // Completed receipts only. Pending ones must survive long interruptions.
+      if (!previous && typeof props.getKeys === 'function') {
+        const day = nowISO().slice(0,10), gcKey = 'QDP_INBOX_RECEIPT_GC';
+        if (props.getProperty(gcKey) !== day) {
+          const cutoff = Date.now() - 30 * 86400000;
+          for (const name of props.getKeys().filter(k => k.startsWith(prefix))) {
+            const receipt = JSON.parse(props.getProperty(name) || '{}');
+            if (receipt.publishedAt && Date.parse(receipt.publishedAt) < cutoff) props.deleteProperty(name);
+          }
+          props.setProperty(gcKey, day);
+        }
+      }
+    }
+    return {publicationId: id, ...state};
+  }, 20000, 'Match and publish Discovery Review imports');
+}
+
+function qdpInboxListings_(ids) {
+  if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some(id => typeof id !== 'string' || !id || id.length > 128)) throw new Error('Choose up to fifty listing IDs.');
+  const ss = ss_(), sheet = ss.getSheetByName(CONFIG.SHEET_EVENTS), width = sheet.getLastColumn();
+  const headers = sheet.getRange(1,1,1,width).getValues()[0], col = qviEventColumns_(headers);
+  if (col.eventId < 0) throw new Error('Events is missing EventID.');
+  const wanted = new Set(ids.map(id => id.toUpperCase())), numbers = [], events = [], seen = new Set();
+  const last = sheet.getLastRow();
+  if (last > 1) sheet.getRange(2,col.eventId+1,last-1,1).getValues().forEach(([id],i) => {
+    if (wanted.has(String(id).trim().toUpperCase())) numbers.push(i+2);
+  });
+  const table = {sheet,headers,col,formulas:new Map()}, calendar = new Map(), tz = ss.getSpreadsheetTimeZone();
+  for (let i=0; i<numbers.length;) {
+    const first=numbers[i++];
+    while (i<numbers.length && numbers[i]===numbers[i-1]+1) i++;
+    const range=sheet.getRange(first,1,numbers[i-1]-first+1,width), rows=range.getValues(), formulas=range.getFormulas();
+    rows.forEach((row,offset) => {
+      const id=String(row[col.eventId]).trim().toUpperCase();
+      if (seen.has(id)) throw new Error('Events has a duplicated EventID: '+id);
+      seen.add(id);
+      table.formulas.set(row,formulas[offset]);
+      const calId=eventIdForApi_(qviS_(qviRead_(row,col,'calId')));
+      if (calId && !calendar.has(calId)) {
+        try { calendar.set(calId,Calendar.Events.get(CONFIG.CALENDAR_ID,calId,{fields:'id,summary,location,description,start,end,colorId,etag,updated,status'})); }
+        catch (error) { if (!/not found|gone|404|410/i.test(error.message)) throw error; calendar.set(calId,null); }
+      }
+      if (calendar.get(calId)?.status==='cancelled') calendar.set(calId,null);
+      events.push(qdpInboxEvent_(table,row,calendar,tz));
+    });
+  }
+  return {events,readAt:nowISO()};
 }
 
 function qdpInboxEvent_(table, row, calendar, sheetTz) {
@@ -91,7 +155,7 @@ function qdpInboxSnapshot_(body) {
   const events = table.rows.map(row => qdpInboxEvent_(table, row, calendar)).filter(event => event.eventId);
   const intake = ss_().getSheetByName('Apify Import');
   const staged = intake ? qviTable_(intake) : {rows: [], index: {}};
-  const snapshot = {inboxVersion: 1, discoveryVersion: '7.4.35', frameUploadVersion: 1, imageUploadVersion: 1, readAt: nowISO(), window: bounds, events,
+  const snapshot = {inboxVersion: 1, discoveryVersion: '7.4.36', frameUploadVersion: 1, imageUploadVersion: 1, readAt: nowISO(), window: bounds, events,
     calendar: [...calendar.values()].map(event => ({id: event.id, title: event.summary || '', location: event.location || '',
       start: event.start, end: event.end, updatedAt: event.updated, description: stripAllQdpMetadata_(event.description || '')})),
     legacyDecisions: qdpDiscoveryTable_(false).records,

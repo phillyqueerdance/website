@@ -10,6 +10,16 @@ export const CORRECTION_FIELDS = Object.freeze(['description','lineup','start','
 const parse = (s, fallback = {}) => { try { return JSON.parse(s); } catch { return fallback; } };
 export const now = () => new Date().toISOString();
 export const today = () => new Intl.DateTimeFormat('en-CA', {timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+// The original date belongs to the discovery identity. Review uses the owner's date.
+export const effectiveDateSQL = "COALESCE(json_extract(edits,'$.effectiveDate'),json_extract(edits,'$.fields.StartDate'),NULLIF(json_extract(data,'$.fields.StartDate'),''),date)";
+const unfinishedSQL = "(status IN ('accepted','ready','importing') OR (status='failed' AND (json_extract(result,'$.sheetSaved')=1 OR json_extract(result,'$.prepared')=1 OR json_extract(result,'$.calendarCreated')=1)))";
+export const upcomingSQL = `(${effectiveDateSQL}='' OR ${effectiveDateSQL}>=?)`;
+export const reviewScopeSQL = `(${upcomingSQL} OR ${unfinishedSQL})`;
+export function reviewCounts(db) {
+  return db.prepare(`SELECT COUNT(*) AS total, COUNT(CASE WHEN decision='INCLUDE' THEN 1 END) AS selected,
+    COUNT(CASE WHEN status='failed' OR error<>'' THEN 1 END) AS failed FROM discovery_items
+    WHERE ${reviewScopeSQL} AND decision<>'EXCLUDE' AND status NOT IN ('imported','existing')`).bind(today()).first();
+}
 export function discoveryOrderSQL() {
   // Sort the entire inbox before LIMIT/OFFSET, including associations whose
   // primary event link now points to a venue or ticket page.
@@ -18,7 +28,7 @@ export function discoveryOrderSQL() {
   const paths = ['p','reel','reels','tv'];
   const prefixes = ['https://instagram.com/','https://www.instagram.com/','https://m.instagram.com/','https://instagr.am/'];
   const instagram = prefixes.flatMap(prefix => paths.map(path => "lower(source.value) LIKE '" + prefix + path + "/%'"));
-  const date = "COALESCE(NULLIF(json_extract(edits,'$.fields.StartDate'),''),NULLIF(json_extract(data,'$.fields.StartDate'),''),date)";
+  const date = effectiveDateSQL;
   const time = "COALESCE(json_extract(edits,'$.fields.StartTime'),json_extract(data,'$.fields.StartTime'),'')";
   return `CASE WHEN EXISTS(SELECT 1 FROM json_each(json_array(${urls.join(',')})) source WHERE ${instagram.join(' OR ')}) THEN 0 ELSE 1 END,
     CASE WHEN ${date}='' THEN 1 ELSE 0 END,${date},${time},created_at,id`;
@@ -29,7 +39,15 @@ export function database(env) {
 }
 export function record(row) {
   const source = parse(row.data), edits = parse(row.edits);
-  return {...source, id:row.id, kind:row.kind, date:row.date,
+  const sourceValues = {};
+  // Legacy saves have no per-field history. Surface differences without dropping owner edits.
+  for (const group of ['fields','changes']) {
+    const values = Object.fromEntries(Object.keys(edits[group] || {}).filter(key =>
+      (source[group]?.[key] ?? '') !== edits[group][key]).map(key => [key, source[group]?.[key] ?? '']));
+    if (Object.keys(values).length) sourceValues[group] = values;
+  }
+  const date = edits.effectiveDate ?? edits.fields?.StartDate ?? (source.fields?.StartDate || row.date);
+  return {...source, id:row.id, kind:row.kind, date, sourceValues,
     fields:{...source.fields,...edits.fields}, changes:{...source.changes,...edits.changes},
     recommendedFields:Object.keys(source.changes || {}),
     selectedFields:edits.selectedFields || source.selectedFields || [],baseline:edits.baseline || source.baseline,
@@ -74,14 +92,16 @@ export async function normalizeItem(raw) {
     changes[key]=value;
   }
   let identity;
-  if(raw.discovery) identity=validateIdentity(raw.discovery);
+  if(raw.continueUndated && raw.discovery?.date==='' && raw.continueUndated===raw.discovery.id && /^[a-f0-9]{64}$/.test(raw.continueUndated)){
+    identity={...validateIdentity({...raw.discovery,date:'2000-01-01'}),date:''};
+  } else if(raw.discovery) identity=validateIdentity(raw.discovery);
   else if(date) identity=await discoveryIdentity({...fields,StartDate:date},kind,JSON.stringify(changes));
   else {
     // Undated leads stay visible, but can never be imported until dated.
     const id=await digest('undated|'+JSON.stringify([fields['Title (internal)'],fields.Location,fields.Event_URL]));
     identity={id,kind,date:'',aliases:[id]};
   }
-  if(identity.kind!==kind || identity.date!==date) throw new Error('The discovery identity does not match this proposal.');
+  if(identity.kind!==kind || (identity.date!==date && !raw.continueUndated)) throw new Error('The discovery identity does not match this proposal.');
   const text=(key,max=6000)=>String(raw[key]||'').slice(0,max);
   const out={fields,changes,discovery:identity,eventId:text('eventId',128),title:text('title',1000)||fields['Title (internal)']||'',
     note:text('note'),readiness:text('readiness',500),sourceUrl:text('sourceUrl',3000)||fields.Instagram_URL||fields.Event_URL||'',
@@ -89,14 +109,32 @@ export async function normalizeItem(raw) {
     selectedFields:[],runId:text('runId',128)};
   if(JSON.stringify(out).length>200000) throw new Error('Proposal is too large.');
   const content={...out};delete content.runId;
-  return {id:identity.id,kind,date,data:out,digest:await digest(JSON.stringify(content))};
+  return {id:identity.id,kind,date:identity.date,data:out,digest:await digest(JSON.stringify(content))};
 }
 export async function stage(db, items) {
   if(!Array.isArray(items)||items.length>10) throw new Error('Submit up to ten proposals per request.');
-  const values=await Promise.all(items.map(normalizeItem)),stamp=now(),statements=[];
+  const stamp=now(),statements=[],values=[];
+  for(const raw of items){
+    if(raw.recoveryFor){
+      if(!/^[a-f0-9]{64}$/.test(raw.recoveryFor) || typeof raw.fields?.Flyer_URL!=='string' || !/^https:\/\//i.test(raw.fields.Flyer_URL) || raw.fields.Flyer_URL.length>3000)throw new Error('Invalid recovered flyer.');
+      values.push({id:raw.recoveryFor,recoveryUrl:raw.fields.Flyer_URL});continue;
+    }
+    if(raw.continueUndated){
+      const prior=await db.prepare('SELECT kind,date FROM discovery_items WHERE id=?').bind(raw.continueUndated).first();
+      if(!prior || prior.kind!=='event' || prior.date!=='' || raw.discovery?.date!=='' || raw.discovery?.id!==raw.continueUndated || raw.kind!=='event')throw new Error('Undated proposal no longer available.');
+    }
+    values.push(await normalizeItem(raw));
+  }
   for(const item of values) {
+    if(item.recoveryUrl){
+      statements.push(db.prepare(`UPDATE discovery_items SET data=json_set(data,'$.fields.Flyer_URL',?,'$.recoveredFlyer',?),is_updated=1,version=version+1,updated_at=?,seen_at=?
+        WHERE id=? AND kind='event' AND status IN ('pending','failed') AND decision<>'EXCLUDE'
+        AND NOT COALESCE(json_extract(result,'$.sheetSaved'),0) AND COALESCE(json_extract(data,'$.fields.Flyer_URL'),'')=''`).bind(item.recoveryUrl,item.recoveryUrl,stamp,stamp,item.id));
+      continue;
+    }
     statements.push(db.prepare(`INSERT INTO discovery_items(id,kind,date,data,digest,created_at,updated_at,seen_at)
-      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,digest=excluded.digest,
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=CASE WHEN COALESCE(json_extract(excluded.data,'$.fields.Flyer_URL'),'')=''
+      AND json_extract(discovery_items.data,'$.recoveredFlyer') IS NOT NULL THEN json_set(excluded.data,'$.fields.Flyer_URL',json_extract(discovery_items.data,'$.recoveredFlyer'),'$.recoveredFlyer',json_extract(discovery_items.data,'$.recoveredFlyer')) ELSE excluded.data END,digest=excluded.digest,
       date=excluded.date,version=discovery_items.version+CASE WHEN discovery_items.digest<>excluded.digest THEN 1 ELSE 0 END,
       is_updated=CASE WHEN discovery_items.digest<>excluded.digest THEN 1 ELSE discovery_items.is_updated END,
       updated_at=CASE WHEN discovery_items.digest<>excluded.digest THEN excluded.updated_at ELSE discovery_items.updated_at END,
@@ -118,7 +156,7 @@ export async function stage(db, items) {
 }
 export async function listItems(db,body={}) {
   const view=String(body.view||'all'),limit=Math.min(50,Math.max(1,Number(body.limit)||25)),offset=Math.max(0,Number(body.offset)||0);
-  const day=today(); let where="(date='' OR date>=?)",params=[day];
+  const day=today(); let where=reviewScopeSQL,params=[day];
   if(view==='excluded') where+=" AND decision='EXCLUDE'";
   else if(view==='imported') where+=" AND status IN ('imported','existing')";
   else {
@@ -128,7 +166,8 @@ export async function listItems(db,body={}) {
     if(view==='waiting') where+=" AND decision='WAIT'";
     if(view==='failed') where+=" AND (status='failed' OR error<>'')";
   }
-  if(body.query) {where+=" AND (data LIKE ? OR edits LIKE ?)";params.push('%'+String(body.query).slice(0,150)+'%','%'+String(body.query).slice(0,150)+'%');}
+  if(/^\d{4}-\d{2}-\d{2}$/.test(body.query||'')) {where+=` AND ${effectiveDateSQL}=?`;params.push(body.query);}
+  else if(body.query) {where+=" AND (data LIKE ? OR edits LIKE ?)";params.push('%'+String(body.query).slice(0,150)+'%','%'+String(body.query).slice(0,150)+'%');}
   const [rows,count]=await db.batch([
     db.prepare(`SELECT * FROM discovery_items WHERE ${where} ORDER BY ${discoveryOrderSQL()} LIMIT ? OFFSET ?`).bind(...params,limit,offset),
     db.prepare(`SELECT COUNT(*) AS count FROM discovery_items WHERE ${where}`).bind(...params)
@@ -141,19 +180,34 @@ export async function saveItem(db,body) {
   if(!row) throw new Error('Proposal not found.');
   if(row.version!==body.version) throw new Error('This proposal changed. Reload it before saving. Your edits have been retained in this page.');
   if(['accepted','imported','existing','importing','ready'].includes(row.status)||parse(row.result).sheetSaved) throw new Error('This proposal has already begun importing. Edit its existing Events record or retry its remaining steps.');
-  const fields=cleanFields(body.fields||{}),current=record(row),changes={...current.changes};
-  for(const [key,value] of Object.entries(body.changes||{})) {
-    if(!CORRECTION_FIELDS.includes(key)||typeof value!=='string'||value.length>50000)throw new Error('Invalid correction field.');
-    changes[key]=value;
+  const current=record(row), source=parse(row.data), previous=parse(row.edits);
+  const edits={...previous,fields:{...previous.fields},changes:{...previous.changes}};
+  for(const [group,values] of Object.entries({fields:cleanFields(body.fields||{}),changes:body.changes||{}})) {
+    for(const [key,value] of Object.entries(values)) {
+      if(group==='changes' && (!CORRECTION_FIELDS.includes(key)||typeof value!=='string'||value.length>50000))throw new Error('Invalid correction field.');
+      // Older open tabs submit the whole form. An unchanged value does not establish ownership.
+      if(body.patch===true || value!==(current[group]?.[key]??'')) edits[group][key]=value;
+    }
+    for(const key of body.restoreSource?.[group]||[]) delete edits[group][key];
   }
+  if(edits.fields.StartDate && !/^\d{4}-\d{2}-\d{2}$/.test(edits.fields.StartDate))throw new Error('Use an ISO event date.');
+  const changes={...source.changes,...edits.changes};
   const decision=body.decision||current.decision;
   if(!['WAIT','INCLUDE','EXCLUDE'].includes(decision))throw new Error('Choose Include, Wait or Exclude.');
-  const selected=body.selectedFields||current.selectedFields;
+  const selected=body.selectedFields??current.selectedFields;
   if(!Array.isArray(selected)||selected.some(k=>!Object.hasOwn(changes,k)))throw new Error('Select available correction fields.');
+  edits.selectedFields=selected;
+  if(body.baseline && (body.baseline.eventId!==current.eventId || JSON.stringify(body.baseline).length>180000))throw new Error('Invalid listing comparison.');
+  if(body.baseline && current.kind==='correction' && decision==='INCLUDE') edits.baseline=body.baseline;
+  delete edits.effectiveDate;
+  if(row.kind==='correction' && selected.includes('start') && changes.start) {
+    const start=changes.start;
+    if(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(start) && Number.isFinite(Date.parse(start))) {
+      edits.effectiveDate=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(start));
+    } else if(/^\d{4}-\d{2}-\d{2}T/.test(start)) edits.effectiveDate=start.slice(0,10);
+  }
   const nonce=crypto.randomUUID();
-  const baseline=body.baseline || current.baseline;
-  if(baseline && (baseline.eventId!==current.eventId || JSON.stringify(baseline).length>180000))throw new Error('Invalid listing comparison.');
-  const edits={fields:{...parse(row.edits).fields,...fields},changes,selectedFields:selected,baseline,_nonce:nonce};
+  edits._nonce=nonce;
   const stamp=now(),aliases=current.discovery.aliases,statements=[db.prepare(`UPDATE discovery_items SET edits=?,decision=?,
     version=version+1,is_new=0,is_updated=0,error='',status='pending',updated_at=? WHERE id=? AND version=? AND status<>'importing'`)
     .bind(JSON.stringify(edits),decision,stamp,row.id,row.version)];
@@ -171,7 +225,7 @@ export async function saveItem(db,body) {
     .bind(decision,stamp,row.id,JSON.stringify(aliases),row.id,nonce));
   const results=await db.batch(statements);
   if(!results[0].meta.changes)throw new Error('This proposal changed during saving. Reload before retrying.');
-  return {item:record({...row,edits:JSON.stringify(edits),decision,version:row.version+1,is_new:0,is_updated:0,status:'pending',error:'',updated_at:stamp})};
+  return {counts:await reviewCounts(db),item:record({...row,edits:JSON.stringify(edits),decision,version:row.version+1,is_new:0,is_updated:0,status:'pending',error:'',updated_at:stamp})};
 }
 export async function reserveBudget(db,body) {
   if(typeof body.id!=='string'||!/^[-a-zA-Z0-9_:]{1,128}$/.test(body.id))throw new Error('A unique reservation ID is required.');

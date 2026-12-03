@@ -8,7 +8,7 @@
   "background_color": "#000000",
   "icons": [
     {
-      "src": "/start-here-logo.png?v=20261014-01",
+      "src": "/favicon.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"

@@ -128,3 +128,34 @@ test('the selected query includes the full selection beyond one hundred entries'
   await db.prepare("UPDATE discovery_items SET decision='INCLUDE'").run();
   const call=ownerApi(db,async()=>{throw new Error('Selection reads must not call Google');}),selected=await call('selected');assert.equal(selected.items.length,101);
 });
+
+test('an overlapping tab and a dropped publish reply resume the same batch at the last completed phase',async()=>{
+  const db=sqliteD1(), first=await item(db);
+  const {ids:[second]}=await stage(db,[candidate({'Title (internal)':'Other night',StartDate:'2099-12-27'})]);
+  const ids=[first.id,second];
+  db._sql.prepare("UPDATE discovery_items SET status='ready',decision='INCLUDE'").run();
+  const props=new Map(), counts=[0,0,0,0];
+  const gas=vm.createContext({Date,Map,Set,JSON,nowISO:()=>new Date().toISOString(),qdpWithWriteLock_:work=>work(),
+    PropertiesService:{getScriptProperties:()=>({getProperty:k=>props.get(k),setProperty:(k,v)=>props.set(k,v)})},
+    qdpInboxReconcileCalendarDrafts_:()=>counts[0]++,pullCalendarToSheet_Full:()=>counts[1]++,
+    qdpLivePublish:()=>counts[2]++,qdpArchivePublish:()=>counts[3]++});
+  vm.runInContext(fs.readFileSync(new URL('../apps-script/DiscoveryInbox.gs',import.meta.url),'utf8'),gas);
+  gas.qdpInboxReconcileCalendarDrafts_=()=>counts[0]++;
+  let dropped=false,unblock,entered;
+  const gate=new Promise(r=>unblock=r), started=new Promise(r=>entered=r);
+  const call=ownerApi(db,async(_,body)=>{
+    const receipt=gas.qdpInboxAdmin_(body);
+    if(body.step===0){entered();await gate;}
+    if(body.step===1 && !dropped){dropped=true;throw Error('Lost response');}
+    return {ok:'yes',...receipt};
+  });
+  const firstReply=call('publish',{ids,stepwise:true});await started;
+  assert.equal((await call('publish',{ids:[second],stepwise:true})).processing,true);
+  unblock();assert.equal((await firstReply).step,1);
+  assert.equal((await call('publish',{ids,stepwise:true})).status,400);
+  assert.equal((await call('publish',{ids:[first.id],stepwise:true})).step,2);
+  assert.equal((await call('publish',{ids,stepwise:true})).step,3);
+  assert.equal((await call('publish',{ids:[second],stepwise:true})).published,2);
+  assert.deepEqual(counts,[1,1,1,1]);
+  assert.equal((await call('publish',{ids})).published,0);
+});

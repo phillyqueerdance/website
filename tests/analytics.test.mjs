@@ -166,3 +166,16 @@ test('authorized pause and resume use the private endpoint and preserve the gap 
   assert.equal(h.sql.prepare('SELECT enabled FROM qdp_analytics_settings').get().enabled, 1);
   assert.equal(h.sql.prepare('SELECT COUNT(*) AS n FROM qdp_analytics_gaps WHERE ended_at IS NULL').get().n, 0);
 });
+
+test('the home summary agrees with full totals and distinguishes zero, missing and partial coverage',async()=>{
+  const h=fixture(),range=analytics.dateRange(new URL('https://qdp.example?days=7'),now);
+  h.sql.prepare('UPDATE qdp_analytics_settings SET started_at=?').run('2026-12-01T06:00:00Z');
+  assert.equal((await analytics.readAnalyticsSummary(h.env,range)).available,false);
+  h.sql.prepare('UPDATE qdp_analytics_settings SET started_at=?').run('2026-10-01T06:00:00Z');
+  const zero=await analytics.readAnalyticsSummary(h.env,range);assert.equal(zero.available,true);assert.equal(zero.partial,false);
+  await analytics.collect(h.env,[visit,open()],now);
+  h.sql.prepare('INSERT INTO qdp_analytics_gaps(started_at,ended_at) VALUES(?,?)').run('2026-11-18T05:00:00Z','2026-11-18T17:00:00Z');
+  const summary=await analytics.readAnalyticsSummary(h.env,range),full=await analytics.readAnalytics(h.env,range,now);
+  assert.equal(summary.partial,true);assert.equal(summary.series,undefined);assert.equal(summary.totals.current.visit,full.totals.current.visit);
+  assert.equal(summary.totals.current.event_open,full.totals.current.event_open);
+});

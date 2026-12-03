@@ -51,7 +51,7 @@ function setup(records=[candidate()],options={}) {
       if(state.failSave)return reply({error:'This proposal changed. Refresh before saving.'},400);
       const item=state.records.find(item=>item.id===body.id);
       if(item.version!==body.version)return reply({error:'Stale revision'},400);
-      Object.assign(item,body,{version:item.version+1});return reply({ok:'yes',item});
+      Object.assign(item,{...body,fields:{...item.fields,...body.fields},changes:{...item.changes,...body.changes},version:item.version+1});return reply({ok:'yes',item,counts:{selected:pending().filter(i=>i.decision==='INCLUDE').length}});
     }
     if(body.action==='selected')return reply({ok:'yes',items:pending().filter(item=>item.decision==='INCLUDE').map(({id,version})=>({id,version}))});
     if(body.action==='import-options')return reply({ok:'yes',phased:!state.legacyImporter,batchSize:state.legacyImporter?5:20});
@@ -104,7 +104,7 @@ test('other correction fields expand from current values and save without promot
   const check=h.field('Apply Status · A night together');check.checked=true;await check.emit('change');await h.settle();
   await h.button('Include').emit('click');await h.settle();
   const saved=h.requests.filter(r=>r.action==='save').at(-1);
-  assert.equal(saved.changes.Status,'Reviewed');assert.deepEqual(saved.selectedFields,['Status']);
+  assert.equal(h.state.records[0].changes.Status,'Reviewed');assert.deepEqual(saved.changes,{});assert.deepEqual(saved.selectedFields,['Status']);
   assert.equal(saved.baseline.fields.Status,'Draft');assert.deepEqual(h.state.records[0].recommendedFields,['description']);
 });
 test('a previously saved manual multiline field remains a textarea when reopening the correction',async()=>{

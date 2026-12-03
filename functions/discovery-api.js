@@ -1,6 +1,6 @@
 import {performanceAction, PERFORMANCE_ACTIONS} from './discovery-performance.js';
 import { verifyAccess, requestAppsScriptAdmin } from './admin/api.js';
-import {database,record,meta,setMeta,stage,listItems,saveItem,reserveBudget,today,now,TASK_ACTIONS,discoveryOrderSQL} from './discovery-store.js';
+import {database,record,meta,setMeta,stage,listItems,saveItem,reserveBudget,today,now,TASK_ACTIONS,discoveryOrderSQL,reviewCounts,reviewScopeSQL} from './discovery-store.js';
 
 const response=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'private, no-store','X-Robots-Tag':'noindex, nofollow','X-Content-Type-Options':'nosniff'}});
 async function bodyJSON(request) {
@@ -34,11 +34,9 @@ async function bootstrap(db) {
     meta(db,'config'),meta(db,'checkpoint'),db.prepare(`SELECT id,day,status,reserved_usd,actual_usd,
       json_object('coverage',json_extract(data,'$.coverage'),'counts',json_extract(data,'$.counts')) AS data,
       updated_at FROM discovery_runs ORDER BY updated_at DESC LIMIT 5`).all(),
-    db.prepare(`SELECT COUNT(*) AS total,SUM(CASE WHEN decision='INCLUDE' THEN 1 ELSE 0 END) AS selected,
-      SUM(CASE WHEN status='failed' OR error<>'' THEN 1 ELSE 0 END) AS failed FROM discovery_items
-      WHERE (date='' OR date>=?) AND decision<>'EXCLUDE' AND status NOT IN ('imported','existing')`).bind(today()).first()
+    reviewCounts(db)
   ]);
-  return {config:config?.value||{},checkpoint,runs:runs.results.map(r=>({...r,data:JSON.parse(r.data)})),counts};
+  return {runRevision:runs.results[0]?[runs.results[0].id,runs.results[0].updated_at].join('|'):'',config:config?.value||{},checkpoint,runs:runs.results.map(r=>({...r,data:JSON.parse(r.data)})),counts};
 }
 async function importSelected(context,db,body) {
   const phase=body.phase||'complete';
@@ -73,7 +71,7 @@ async function importSelected(context,db,body) {
   if(!claimed.length)return {results};
   let upstream;
   try {upstream=await apps(context.env,{action:'admin.discovery.import',phase,items:claimed.map(item=>({id:item.id,kind:item.kind,fields:item.fields,
-    eventId:item.eventId,changes:Object.fromEntries(item.selectedFields.map(key=>[key,item.changes[key]])),baseline:item.baseline,
+    eventId:item.eventId,changes:Object.fromEntries(item.selectedFields.map(key=>[key,correctionValue(key,item.changes[key],item.baseline?.fields?.timezone)])),baseline:item.baseline,
     discovery:item.discovery,sourceUrl:item.sourceUrl,listingUrl:item.listingUrl}))});}
   catch(error){upstream={results:claimed.map(item=>({id:item.id,error:error.message}))};}
   const updates=[],confirmed=[];
@@ -93,19 +91,50 @@ async function importSelected(context,db,body) {
   saved.forEach((result,index)=>results.push(result.meta.changes?confirmed[index]:{id:claimed[index].id,error:'The import lease changed. Refresh to check its saved progress.'}));
   return {results};
 }
-async function publish(context,db,body) {
-  if(!Array.isArray(body.ids)||body.ids.length>5000||!body.ids.length)throw new Error('Choose completed imports to publish.');
-  const ids=[...new Set(body.ids)].filter(id=>/^[a-f0-9]{64}$/.test(id));
-  const pending=await db.prepare(`SELECT id FROM discovery_items WHERE status='ready' AND id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(ids)).all();
-  if(!pending.results.length)return {published:0};
-  try {
-    const publication=await apps(context.env,{action:'admin.discovery.publish'});
-    const stamp=now();await db.prepare(`UPDATE discovery_items SET status='imported',
-      result=json_set(result,'$.publishedAt',?,'$.publication',json(?)),error='',version=version+1,updated_at=?
-      WHERE status='ready' AND id IN (SELECT value FROM json_each(?))`)
-      .bind(stamp,JSON.stringify(publication),stamp,JSON.stringify(pending.results.map(r=>r.id))).run();
-    return {published:pending.results.length,publication};
-  }catch(error){await db.prepare("UPDATE discovery_items SET error=? WHERE status='ready' AND id IN (SELECT value FROM json_each(?))").bind('Website refresh: '+error.message,JSON.stringify(ids)).run();throw error;}
+// Keep membership stable even if the next request selects a subset or another tab overlaps.
+async function publish(context,db,body,upstream=apps) {
+  if(!Array.isArray(body.ids)||!body.ids.length||body.ids.length>5000||body.ids.some(id=>!/^[a-f0-9]{64}$/.test(id)))throw new Error('Choose completed imports to publish.');
+  const ids=JSON.stringify([...new Set(body.ids)]), within='id IN (SELECT value FROM json_each(?))';
+  await db.prepare(`UPDATE discovery_items SET result=json_set(result,'$.publicationId',?,'$.publicationStep',0)
+    WHERE status='ready' AND ${within} AND json_extract(result,'$.publicationId') IS NULL`).bind(crypto.randomUUID(),ids).run();
+  let published=0,publication;
+  for(;;) {
+    const row=await db.prepare(`SELECT json_extract(result,'$.publicationId') AS job,json_extract(result,'$.publicationStep') AS step
+      FROM discovery_items WHERE status='ready' AND ${within} ORDER BY updated_at,id LIMIT 1`).bind(ids).first();
+    if(!row)return {published,publication,pending:false};
+    const group="status='ready' AND json_extract(result,'$.publicationId')=?", token=crypto.randomUUID();
+    const claim=await db.prepare(`UPDATE discovery_items SET lease=?,lease_until=? WHERE ${group}
+      AND json_extract(result,'$.publicationStep')=? AND (lease IS NULL OR lease_until<?)`)
+      .bind(token,Date.now()+7*60000,row.job,row.step,Date.now()).run();
+    if(!claim.meta.changes)return {published,pending:true,processing:true,step:row.step};
+    try {
+      publication=await upstream(context.env,{action:'admin.discovery.publish',publicationId:row.job,step:row.step});
+      const legacy=!publication.publicationId&&Boolean(publication.publishedAt);
+      const step=legacy?4:publication.step, stamp=now();
+      if(!legacy&&(publication.publicationId!==row.job||!Number.isInteger(step)||step<=row.step||step>4||(step===4&&!publication.publishedAt)))
+        throw new Error('The publication phase was not confirmed.');
+      if(step===4) {
+        const done=await db.prepare(`UPDATE discovery_items SET status='imported',result=json_set(result,'$.publicationStep',4,'$.publishedAt',?,'$.publication',json(?)),
+          error='',version=version+1,updated_at=?,lease=NULL,lease_until=0 WHERE ${group} AND lease=?`)
+          .bind(publication.publishedAt,JSON.stringify(publication),stamp,row.job,token).run();
+        published+=done.meta.changes;
+      } else await db.prepare(`UPDATE discovery_items SET result=json_set(result,'$.publicationStep',?),error='',updated_at=?,lease=NULL,lease_until=0 WHERE ${group} AND lease=?`)
+        .bind(step,stamp,row.job,token).run();
+      if(body.stepwise && step<4)return {published,publication,pending:true,step};
+      if(body.stepwise && step===4) {
+        const next=await db.prepare(`SELECT 1 FROM discovery_items WHERE status='ready' AND ${within} LIMIT 1`).bind(ids).first();
+        return {published,publication,pending:!!next,step:next?0:4};
+      }
+    }catch(error){
+      await db.prepare(`UPDATE discovery_items SET error=?,lease=NULL,lease_until=0 WHERE ${group} AND lease=?`).bind('Website refresh: '+error.message,row.job,token).run();
+      throw error;
+    }
+  }
+}
+function correctionValue(key,value,zone) {
+  if(!['start','end'].includes(key)||!/(?:Z|[+-]\d{2}:?\d{2})$/.test(value))return value;
+  const parts=new Intl.DateTimeFormat('sv-SE',{timeZone:zone||'America/New_York',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(new Date(value));
+  return parts.replace(' ','T');
 }
 export async function discoveryRequest(context,isTask=false) {
   try {
@@ -119,8 +148,14 @@ export async function discoveryRequest(context,isTask=false) {
     const db=database(context.env);let result;
     if(PERFORMANCE_ACTIONS.has(action)) result=await performanceAction(db,action,body,payload=>apps(context.env,payload));
     else if(action==='bootstrap') result=await bootstrap(db);
-    else if(action==='items') result=await listItems(db,body);
+    else if(action==='items') {
+      const extra=!isTask&&body.withCounts;
+      const [page,counts,run]=await Promise.all([listItems(db,body),extra?reviewCounts(db):null,
+        extra?db.prepare('SELECT id,updated_at FROM discovery_runs ORDER BY updated_at DESC LIMIT 1').first():null]);
+      result={...page,...(counts?{counts,runRevision:run?[run.id,run.updated_at].join('|'):''}:{})};
+    }
     else if(action==='stage') result=await stage(db,body.items);
+    else if(action==='counts'&&!isTask)result={counts:await reviewCounts(db)};
     else if(action==='save'&&!isTask)result=await saveItem(db,body);
     else if(action==='import-options'&&!isTask) {
       try {
@@ -133,13 +168,13 @@ export async function discoveryRequest(context,isTask=false) {
       }
     }
     else if(action==='selected'&&!isTask)result={items:(await db.prepare(`SELECT id,version FROM discovery_items WHERE decision='INCLUDE'
-      AND (date='' OR date>=?) AND status NOT IN ('imported','existing') ORDER BY ${discoveryOrderSQL()}`).bind(today()).all()).results};
+      AND ${reviewScopeSQL} AND status NOT IN ('imported','existing') ORDER BY ${discoveryOrderSQL()}`).bind(today()).all()).results};
     else if(action==='import'&&!isTask)result=await importSelected(context,db,body);
     else if(action==='publish'&&!isTask)result=await publish(context,db,body);
     else if(action==='listings'&&!isTask) {
       if(!Array.isArray(body.eventIds)||!body.eventIds.length||body.eventIds.length>50||body.eventIds.some(id=>typeof id!=='string'||id.length>128))throw new Error('Choose up to fifty current listings.');
       const wanted=new Set(body.eventIds.map(id=>id.toUpperCase()));
-      const current=await apps(context.env,{action:'admin.discovery.snapshot'});
+      const current=await apps(context.env,{action:'admin.discovery.snapshot',mode:'listings',eventIds:[...wanted]});
       // Comparisons are read-only: do not reconcile legacy decisions or change proposal versions here.
       result={events:(current.events||[]).filter(event=>wanted.has(event.eventId.toUpperCase())),readAt:current.readAt};
     }

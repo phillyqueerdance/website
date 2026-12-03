@@ -114,7 +114,7 @@ function qdpArchiveProfiles_(ss, kind, artistFlags) {
           partyIds: qdpArchiveIds_(qdpArchiveValue_(row, data.index, ['Artist_Parties'])),
           collectiveIds: qdpArchiveIds_(qdpArchiveValue_(row, data.index, ['Artist_Collectives'])),
           music: qdpArchiveLink_(qdpArchiveFirstText_(row, data.index,
-            ['Music_URL', 'Music', 'SoundCloud', 'Bandcamp', 'Mixcloud']))
+            ['Music_Link', 'Music_URL', 'Music', 'SoundCloud', 'Bandcamp', 'Mixcloud']))
         }
       : kind === 'venues' ? {
           ...shared,

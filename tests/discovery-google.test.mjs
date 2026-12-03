@@ -195,3 +195,18 @@ test('owner-approved description content is not an additional required-field gat
  assert.equal(f.context.qdpInboxImport_([item]).results[0].error,undefined);assert.equal(f.calls.inserts,1);
  assert.equal(f.context.qdpInboxAdmin_({action:'admin.discovery.import',phase:'capabilities'}).optionalDetails,true);
 });
+
+test('targeted listing comparisons read only requested rows and Calendar IDs, retaining formula protection',()=>{
+ const f=fixture(),ctx=f.context,table=f.table(),reads=[],gets=[];
+ const range=table.sheet.getRange.bind(table.sheet);table.sheet.getRange=(...args)=>{reads.push(args);return range(...args);};
+ ctx.ss_().getSheetByName=n=>{assert.equal(n,'Events');return table.sheet;};ctx.qviEventColumns_=()=>f.c;
+ ctx.buildLookupMaps_=()=>{throw Error('Full lookup built');};
+ const get=ctx.Calendar.Events.get;ctx.Calendar.Events.get=(cal,id,options)=>{gets.push(id);assert.ok(options.fields.includes('etag'));return get(cal,id);};
+ for(let i=1;i<=5;i++){
+   const row=Array(headers.length).fill('');row[f.c.eventId]='ID'+i;row[f.c.calId]='cal'+i;row[f.c.title]='Night '+i;f.rows.push(row);
+   f.calendar.set('cal'+i,{id:'cal'+i,etag:'test',start:{dateTime:'2099-06-01T01:00:00Z'},end:{dateTime:'2099-06-01T05:00:00Z'}});
+ }
+ const out=ctx.qdpInboxAdmin_({action:'admin.discovery.snapshot',mode:'listings',eventIds:['ID2','id3']});
+ assert.deepEqual(Array.from(out.events,e=>e.eventId),['ID2','ID3']);assert.deepEqual(gets,['cal2','cal3']);
+ assert.equal(f.calls.lists,0);assert.deepEqual(reads,[[1,1,1,headers.length],[2,1,5,1],[3,1,2,headers.length]]);
+});

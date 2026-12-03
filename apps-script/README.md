@@ -1,5 +1,10 @@
 # QDP public-data publisher, event pages, and profiles
 
+## December 3 audit release
+
+For the current Index, replace **Core.gs**, **PublicData.gs**, **DiscoveryInbox.gs**, **ArchiveReview.gs** and **ArchiveBackfill.gs** together. Save and update the existing web-app deployment to a new version, keeping its URL, credentials and triggers. Imports.gs, scraper.gs and ApifyAdminImport.gs are unchanged. The repository's historical archive-feed.gs also recognizes Music_Link; do not add it to an Index using the complete PublicData.gs.
+
+
 ## Automatic discovery feedback through Apps Script (v7.4.29)
 
 The supplied complete **Core.gs v7.4.29** records Admin review choices in a

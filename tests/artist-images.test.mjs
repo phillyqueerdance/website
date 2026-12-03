@@ -144,3 +144,12 @@ for (const { kind, sheet: sheetName, image } of imageKinds) {
     assert.throws(() => context[convert](), new RegExp('Raw_' + image + ' column'));
   });
 }
+
+for(const [label,source] of publisherSources)test(label+': Music_Link has precedence, historical links still work, private artists stay hidden',()=>{
+ const c=vm.createContext({Date,Map,Set,JSON,CONFIG:config,ss_:()=>({}),trim:v=>String(v??'').trim()});vm.runInContext(source,c);
+ c.qdpPublicReadContext_=()=>({});const h=['ArtistID','StageName','Public_OK','Music_Link','Music_URL'];
+ c.qdpArchiveSheet_=()=>({index:Object.fromEntries(h.map((k,i)=>[k.toLowerCase(),i])),rows:[
+ ['A','Artist A','Yes','https://artist.example/new','https://artist.example/old'],
+ ['B','Artist B','Yes','','https://artist.example/old'],['C','Artist C','No','https://artist.example/private','']]});
+ const dir=c.qdpArchiveProfiles_({},'artists',new Map());assert.equal(dir.get('A').music,'https://artist.example/new');assert.equal(dir.get('B').music,'https://artist.example/old');assert.equal(dir.has('C'),false);
+});
