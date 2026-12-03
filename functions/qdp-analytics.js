@@ -142,6 +142,26 @@ export async function collect(env, items, now = new Date()) {
   return Boolean(result[0]?.meta?.changes);
 }
 
+// The Admin home needs four counters and coverage, not rankings or a comparison period.
+export async function readAnalyticsSummary(env,range) {
+  if(!configured(env))return {configured:false,enabled:false,available:false,range};
+  const {start,end}=range,db=env.QDP_ANALYTICS;
+  // Philadelphia midnight occurs at 04:00Z or 05:00Z. Check the local date at 04:00,
+  // which also handles the two daylight-saving transition dates.
+  const midnight=day=>day+(phillyDay(new Date(day+'T04:00:00Z'))===day?'T04:00:00.000Z':'T05:00:00.000Z');
+  const first=midnight(start),after=midnight(shiftDay(end,1));
+  const [settings,counts,gap,cap]=await db.batch([
+    db.prepare('SELECT enabled,started_at FROM qdp_analytics_settings WHERE id=1'),
+    db.prepare("SELECT metric,SUM(total) AS total FROM qdp_analytics_counts WHERE day BETWEEN ? AND ? AND metric IN ('visit','event_open','link_copy','calendar_click') GROUP BY metric").bind(start,end),
+    db.prepare('SELECT 1 FROM qdp_analytics_gaps WHERE started_at<? AND (ended_at IS NULL OR ended_at>=?) LIMIT 1').bind(after,first),
+    db.prepare('SELECT 1 FROM qdp_analytics_budget WHERE limited=1 AND day BETWEEN ? AND ? LIMIT 1').bind(start,shiftDay(end,1))
+  ]);
+  const state=settings.results[0]; if(!state)throw new Error('Missing analytics settings.');
+  const since=state.started_at?phillyDay(new Date(state.started_at)):'',available=Boolean(since&&since<=end);
+  return {configured:true,enabled:Boolean(state.enabled),available,partial:available&&(since>=start||!!gap.results.length||!!cap.results.length),
+    range,totals:{current:Object.fromEntries(counts.results.map(r=>[r.metric,Number(r.total)]))}};
+}
+
 export async function readAnalytics(env, range, now = new Date()) {
   if (!configured(env)) return { configured: false, enabled: false,
     message: "Analytics setup is incomplete. Connect QDP_ANALYTICS and confirm the Workers Free plan.", range };

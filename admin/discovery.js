@@ -15,7 +15,14 @@ const node = (tag, text = '', cls = '') => {
 };
 const locked = item => ['accepted','ready','importing','imported','existing'].includes(item.status) || !!item.result?.sheetSaved;
 const title = item => item.fields['Title (internal)'] || item.title || 'Untitled lead';
-const editable = item => ({fields:item.fields, changes:item.changes, selectedFields:item.selectedFields, decision:item.decision, baseline:item.baseline});
+let reloadDates=false,overlapCounts=false;
+function patchFor(ui) {
+  const {item, edits, restoreSource} = ui;
+  const body = {patch:true,fields:{...edits.fields},changes:{...edits.changes},selectedFields:item.selectedFields,decision:item.decision};
+  if (restoreSource) body.restoreSource=restoreSource;
+  if (item.kind==='correction' && item.decision==='INCLUDE') body.baseline=item.baseline;
+  return body;
+}
 
 function link(label, url, cls = 'discovery-listing-link') {
   try {
@@ -61,10 +68,10 @@ async function request(action, data = {}) {
 }
 function controls() {
   el.add.disabled = !!busy || saving.size > 0 || selected === 0;
-  el.refresh.disabled = el.export.disabled = !!busy || saving.size > 0;
-  el.view.disabled = el.query.disabled = !!busy || saving.size > 0;
-  el.previous.disabled = !!busy || saving.size > 0 || offset === 0;
-  el.next.disabled = !!busy || saving.size > 0 || offset + 25 >= total;
+  el.refresh.disabled = el.export.disabled = !!busy;
+  el.view.disabled = el.query.disabled = !!busy;
+  el.previous.disabled = !!busy || offset === 0;
+  el.next.disabled = !!busy || offset + 25 >= total;
   el.selection.textContent = selected + ' selected';
   for (const ui of cards.values()) {
     const disabled = !!busy || saving.has(ui.item.id) || locked(ui.item);
@@ -92,12 +99,15 @@ function comparisonNote(ui) {
 }
 function save(ui, {decision, notify = false} = {}) {
   const item = ui.item;
+  clearTimeout(ui.editTimer);
   if (decision) item.decision = decision;
+  if (!decision && !notify && !dirty.has(item.id)) return saving.get(item.id) || Promise.resolve();
   dirty.set(item.id, ui);
   const progress = decision ? 'Saving ' + decision[0] + decision.slice(1).toLowerCase() + '…' : 'Saving edits…';
   cardMessage(ui, progress, 'busy', notify);
   const previous = saving.get(item.id) || Promise.resolve();
   const operation = previous.catch(() => {}).then(async () => {
+    if (!decision && !notify && !dirty.has(item.id)) return;
     try {
       if (item.kind === 'correction' && item.decision === 'INCLUDE') {
         if (!item.selectedFields.length) throw new Error('Choose at least one correction field to apply, then select Include.');
@@ -108,32 +118,46 @@ function save(ui, {decision, notify = false} = {}) {
         if (!ui.current) throw new Error('The current QDP listing is unavailable. Retry the comparison before choosing Include. Wait and Exclude can still be saved.');
         item.baseline = ui.current;
       }
-      const submitted = JSON.stringify(editable(item));
+      const submitted = JSON.stringify(patchFor(ui));
       const result = await request('save', {id:item.id, version:item.version, ...JSON.parse(submitted)});
       const saved = result.item;
       if (!saved || saved.id !== item.id || !Number.isInteger(saved.version) || saved.version <= item.version || saved.decision !== JSON.parse(submitted).decision) {
         throw new Error('The save was not confirmed. Your edits are still here; refresh to check the saved result.');
       }
-      const unchanged = JSON.stringify(editable(item)) === submitted;
+      const unchanged = JSON.stringify(patchFor(ui)) === submitted;
+      const sent=JSON.parse(submitted);
+      for(const group of ['fields','changes']) for(const [key,value] of Object.entries(sent[group])) {
+        if(ui.edits[group][key]===value) delete ui.edits[group][key];
+      }
+      if(JSON.stringify(sent.restoreSource)===JSON.stringify(ui.restoreSource)) delete ui.restoreSource;
+      if(saved.date!==item.date) reloadDates=true;
       item.version = saved.version;
       ui.savedDecision = saved.decision;
       if (unchanged) { Object.assign(item, saved); dirty.delete(item.id); }
-      else { item.status = saved.status; item.error = saved.error; item.result = saved.result; }
+      else { item.date=saved.date; item.status = saved.status; item.error = saved.error; item.result = saved.result; }
+      ui.meta.textContent=[dateLabel(saved.date),item.fields.Location].filter(Boolean).join(' · ');
+      if (unchanged) showSourceDifferences(ui);
       ui.error.hidden = true;
       const done = unchanged ? (decision ? decisionLabels[decision] : 'Edits saved') : 'Saved. Your newer edits still need saving.';
       cardMessage(ui, done, unchanged ? 'success' : 'info', notify);
       comparisonNote(ui);
-      try { await refreshSummary(); }
-      catch (error) { status('Your change was saved, but the selection count could not refresh. ' + error.message, 'error'); }
+      if(result.counts) selected=result.counts.selected || 0;
+      else await refreshSummary();
     } catch (error) {
       if (decision) item.decision = ui.savedDecision;
       cardMessage(ui, 'Not saved: ' + error.message, 'error', true);
       throw error;
     }
   });
+  if(saving.size&&!saving.has(item.id))overlapCounts=true;
   saving.set(item.id, operation);
   controls();
-  const finish = () => { if (saving.get(item.id) === operation) saving.delete(item.id); controls(); };
+  const finish = () => {
+    if (saving.get(item.id) === operation) saving.delete(item.id);
+    controls();
+    if(overlapCounts && !saving.size){overlapCounts=false;const gen=viewGeneration;void request('counts').then(r=>{if(!saving.size&&gen===viewGeneration){selected=r.counts.selected||0;controls();}}).catch(()=>{});}
+    if(reloadDates && !saving.size && !dirty.size && !busy) {reloadDates=false;void load().catch(()=>{});}
+  };
   operation.then(finish, finish);
   return operation;
 }
@@ -148,8 +172,11 @@ function field(ui, definition) {
   input.value = ui.item.fields[definition.name] || '';
   input.setAttribute('aria-label', definition.label + ' · ' + title(ui.item));
   if (ui.item.fields[definition.name] && !input.value) { input.type = 'text'; input.value = ui.item.fields[definition.name]; }
-  input.addEventListener('input', () => { ui.item.fields[definition.name] = input.value; markDirty(ui); });
-  input.addEventListener('change', () => save(ui).catch(() => {}));
+  input.addEventListener('input', () => { ui.edits.fields[definition.name] = ui.item.fields[definition.name] = input.value; markDirty(ui); });
+  input.addEventListener('change', () => {
+    if(ui.editor.contains?.(document.activeElement)) {clearTimeout(ui.editTimer);ui.editTimer=setTimeout(()=>save(ui).catch(()=>{}),300);}
+    else save(ui).catch(()=>{});
+  });
   label.append(input);
   return label;
 }
@@ -275,7 +302,6 @@ function correctionEditor(ui) {
     if (key === 'start' || key === 'end') {
       input.type = 'datetime-local'; input.step = 1;
       input.value = localTime(value);
-      if (Object.hasOwn(item.changes,key)) item.changes[key] = input.value;
     } else {
       if (key === 'flyer' || definition.type === 'url') input.type = 'url';
       else if (['date','time'].includes(definition.type)) input.type = definition.type;
@@ -284,12 +310,15 @@ function correctionEditor(ui) {
     if (key === 'flyer' && value) proposed.append(flyer(value, 'Recommended flyer'));
     proposed.append(input);
     checkbox.addEventListener('change', () => {
-      if (checkbox.checked) item.changes[key] = input.value;
+      if (checkbox.checked && !Object.hasOwn(item.changes,key)) ui.edits.changes[key] = item.changes[key] = input.value;
       item.selectedFields = checkbox.checked ? [...new Set([...item.selectedFields, key])] : item.selectedFields.filter(field => field !== key);
       markDirty(ui); save(ui, {notify:true}).catch(() => {});
     });
-    input.addEventListener('input', () => { item.changes[key] = input.value; markDirty(ui); });
-    input.addEventListener('change', () => save(ui).catch(() => {}));
+    input.addEventListener('input', () => { ui.edits.changes[key] = item.changes[key] = input.value; markDirty(ui); });
+    input.addEventListener('change', () => {
+    if(ui.editor.contains?.(document.activeElement)) {clearTimeout(ui.editTimer);ui.editTimer=setTimeout(()=>save(ui).catch(()=>{}),300);}
+    else save(ui).catch(()=>{});
+  });
     columns.append(current, proposed); row.append(heading, columns); parent.append(row);
   }
   for (const key of recommended) if (Object.hasOwn(item.changes,key)) appendChange(key,item.changes[key],editor,{},true);
@@ -319,16 +348,40 @@ function eventEditor(ui) {
   ]) fields.append(field(ui, definition));
   more.append(fields); ui.editor.append(more);
 }
+function showSourceDifferences(ui) {
+  ui.differences.replaceChildren();
+  const groups=Object.entries(ui.item.sourceValues||{});
+  ui.differences.hidden=!groups.length || locked(ui.item);
+  if(ui.differences.hidden) return;
+  ui.differences.append(node('summary','Saved edits that differ from the source'));
+  for(const [group,values] of groups) for(const [key,value] of Object.entries(values)) {
+    const row=node('div'), restore=node('button','Use source value','discovery-button');
+    restore.type='button';
+    row.append(node('strong',fieldLabels[key]||key),node('p','Saved: '+(ui.item[group][key]||'(blank)')),node('p','Source: '+(value||'(blank)')),restore);
+    restore.addEventListener('click',async()=>{
+      (ui.restoreSource ||= {})[group]=[...new Set([...(ui.restoreSource?.[group]||[]),key])];
+      delete ui.edits[group][key];
+      if(group==='changes' && !ui.item.recommendedFields.includes(key)) {
+        ui.item.selectedFields=ui.item.selectedFields.filter(k=>k!==key);
+        if(ui.item.decision==='INCLUDE'&&!ui.item.selectedFields.length)ui.item.decision='WAIT';
+      }
+      markDirty(ui);
+      try {await save(ui,{notify:true});await flushEdits();await load();} catch { /* The card displays the error. */ }
+    });
+    ui.differences.append(row);
+  }
+}
 function card(item) {
   const article = node('article', '', 'apify-card'); article.dataset.kind = item.kind; article.dataset.id = item.id;
   const heading = node('div', '', 'apify-card-header'), summary = node('div', '', 'discovery-card-title');
   const type = node('div', item.kind === 'correction' ? 'Listing correction' : 'New event', 'discovery-card-type');
   if (item.isNew || item.isUpdated) type.append(node('span', item.isUpdated ? 'Updated' : 'New', 'discovery-badge'));
-  summary.append(type, node('h2', title(item)), node('p', [dateLabel(item.date), item.fields.Location].filter(Boolean).join(' · '), 'discovery-card-meta'));
-  const state = item.status === 'ready' ? 'Saved to Events and Calendar; website refresh pending.' : item.status === 'accepted' ? 'Prepared for Calendar. Add selected to QDP will finish the remaining steps.' : item.status === 'imported' ? 'Website refresh completed.' : item.status === 'existing' ? 'Already present in QDP.' : item.status === 'importing' ? 'Import is processing. Refresh to check its result.' : item.readiness || '';
+  const meta=node('p',[dateLabel(item.date),item.fields.Location].filter(Boolean).join(' · '),'discovery-card-meta');
+  summary.append(type, node('h2', title(item)),meta);
+  const state = item.status === 'ready' ? (['Saved to Events and Calendar; website refresh pending.','Calendar receipts reconciled; ID matching pending.','Calendar Pull completed; live publication pending.','Live events published; archive publication pending.'][item.result?.publicationStep||0]) : item.status === 'accepted' ? 'Prepared for Calendar. Add selected to QDP will finish the remaining steps.' : item.status === 'imported' ? 'Website refresh completed.' : item.status === 'existing' ? 'Already present in QDP.' : item.status === 'importing' ? 'Import is processing. Refresh to check its result.' : item.readiness || '';
   if (state) summary.append(node('p', state, 'discovery-card-status'));
   heading.append(summary); article.append(heading);
-  const ui = {item, article, savedDecision:item.decision, current:null, currentCells:new Map(), decisions:[], comparing:false};
+  const ui = {item, article, meta, edits:{fields:{},changes:{}}, savedDecision:item.decision, current:null, currentCells:new Map(), decisions:[], comparing:false};
   ui.message = node('p', locked(item) ? 'Saved to QDP' : decisionLabels[item.decision] || 'Choose a review decision', 'discovery-save-status');
   ui.message.setAttribute('role', 'status'); ui.message.setAttribute('aria-live', 'polite');
   const bar = node('div', '', 'discovery-decision-bar'), choices = node('fieldset', '', 'apify-decisions');
@@ -358,6 +411,7 @@ function card(item) {
   if (item.result?.eventId) { const edit = link('Edit accepted event', location.origin + '/admin/?editEvent=' + encodeURIComponent(item.result.eventId) + '#events'); if (edit) media.append(edit); }
   ui.editor = node('fieldset', '', 'apify-editor'); ui.editor.disabled = locked(item);
   if (item.kind === 'correction') correctionEditor(ui); else eventEditor(ui);
+  ui.differences=node('details','','discovery-more');showSourceDifferences(ui);ui.editor.append(ui.differences);
   ui.save = node('button', 'Save edits', 'discovery-button'); ui.save.type = 'button';
   ui.save.addEventListener('click', async () => {
     ui.save.textContent = 'Saving…'; ui.save.setAttribute('aria-busy', 'true');
@@ -389,17 +443,19 @@ function renderCoverage(coverage) {
 }
 async function refreshSummary() {
   const data = await request('bootstrap');
+  summaryRevision=data.runRevision||'';
   selected = data.counts.selected || 0;
   const run = data.runs[0];
   el['run-status'].textContent = run ? 'Latest review · ' + dateLabel(run.day) + ' · ' + run.status.replace(/[_-]/g, ' ') : 'Your saved backlog is ready.';
   renderCoverage(data.checkpoint?.value?.coverage || run?.data?.coverage || {});
   controls();
 }
-async function load() {
+let summaryLoaded=false,summaryRevision='';
+async function load(refreshCoverage=false) {
   busy++; controls(); el.items.setAttribute('aria-busy', 'true');
   status('Loading discoveries…', 'busy', false);
   try {
-    const data = await request('items', {view:el.view.value, query:el.query.value, offset});
+    const data = await request('items', {view:el.view.value, query:el.query.value, offset,withCounts:summaryLoaded&&!refreshCoverage});
     rows = data.items; total = data.total; cards.clear(); viewGeneration++; listingsJob = null;
     el.items.replaceChildren(...rows.map(card));
     if (!rows.length) {
@@ -408,7 +464,7 @@ async function load() {
     el.count.textContent = total + ' ' + el.view.options[el.view.selectedIndex].text.toLowerCase() + ' item' + (total === 1 ? '' : 's');
     el.page.textContent = total ? (offset + 1) + '–' + Math.min(offset + 25, total) + ' of ' + total : 'No items';
     void loadComparisons().catch(() => {});
-    await refreshSummary();
+    if(!summaryLoaded||refreshCoverage||(data.runRevision!=null && summaryRevision!==data.runRevision)){await refreshSummary();summaryLoaded=true;} else if(data.counts)selected=data.counts.selected||0;
     status('', 'info', false);
   } catch (error) { status('Could not load the inbox: ' + error.message, 'error'); throw error; }
   finally { busy--; el.items.setAttribute('aria-busy', 'false'); controls(); }
@@ -452,13 +508,19 @@ el.add.addEventListener('click', () => action(el.add, 'Adding selected items…'
   }
   if (ids.size) {
     status(options.phased ? '3 of 3 · Matching IDs with one Calendar Pull, then refreshing QDP…' : 'Refreshing QDP for ' + ids.size + ' item(s)…', 'busy');
-    await request('publish', {ids:[...ids]});
+    const phases=['Reconciling Calendar receipts','Matching IDs with one Calendar Pull','Publishing live events','Publishing archive data'];
+    let outcome;
+    do {
+      status('3 of 3 · '+phases[outcome?.step || 0]+(outcome?.processing?' · in progress in another request…':'…'),'busy');
+      outcome=await request('publish',{ids:[...ids],stepwise:true});
+      if(outcome.processing) await new Promise(resolve=>setTimeout(resolve,2500));
+    } while(outcome.pending);
   }
   await load();
   status(completed.size + ' item(s) completed.' + (errors.length ? '\n' + errors.length + ' need attention:\n' + [...new Set(errors)].join('\n') : '') + (warnings.length ? '\n' + [...new Set(warnings)].join('\n') : '') + (options.notice ? '\n' + options.notice : ''), errors.length ? 'error' : 'success');
 }));
 el.refresh.addEventListener('click', () => action(el.refresh, 'Refreshing inbox…', async () => {
-  await flushEdits(); await load(); status('Inbox refreshed.', 'success');
+  await flushEdits(); await load(true); status('Inbox refreshed.', 'success');
 }));
 el.view.addEventListener('change', () => action(el.refresh, 'Loading view…', async () => {
   await flushEdits(); offset = 0; await load(); status('View updated.', 'success');

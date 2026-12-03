@@ -1,6 +1,6 @@
 // Recovery is limited to upcoming/undated inbox editions still missing artwork.
 // This queue never imports, publishes, removes screening history or changes decisions.
-import {meta,setMeta,record,now,today} from './discovery-store.js';
+import {meta,setMeta,record,now,today,upcomingSQL} from './discovery-store.js';
 import {digest,sourceReference} from '../shared/discovery-identity.js';
 import {readSnapshot} from './discovery-snapshot.js';
 const validRun=id=>typeof id==='string'&&/^[-a-zA-Z0-9_:]{1,128}$/.test(id);
@@ -9,8 +9,8 @@ const missingFlyer=item=>!String(item.fields.Flyer_URL||'').trim();
 
 async function targets(db) {
   const rows=await db.prepare(`SELECT * FROM discovery_items WHERE kind='event' AND decision<>'EXCLUDE'
-    AND (COALESCE(NULLIF(json_extract(edits,'$.fields.StartDate'),''),date)='' OR COALESCE(NULLIF(json_extract(edits,'$.fields.StartDate'),''),date)>=?)
-    AND trim(COALESCE(json_extract(edits,'$.fields.Flyer_URL'),json_extract(data,'$.fields.Flyer_URL'),''))=''`).bind(today()).all();
+    AND ${upcomingSQL} AND trim(COALESCE(json_extract(data,'$.fields.Flyer_URL'),''))=''
+    AND trim(COALESCE(json_extract(edits,'$.fields.Flyer_URL'),''))=''`).bind(today()).all();
   const items=rows.results.map(record).filter(item=>!blocked.has(item.status)&&missingFlyer(item));
   const head=(await readSnapshot(db))?.value;
   const ids=new Set(items.map(item=>String(item.result?.eventId||item.eventId||'').toUpperCase()).filter(Boolean));
@@ -30,7 +30,7 @@ async function groupsFor(db) {
     groups.get(ref).items.push(item);
   }
   return [...groups.values()].sort((a,b)=>{
-    const earliest=g=>g.items.map(i=>i.fields.StartDate||i.date||'9999').sort()[0];
+    const earliest=g=>g.items.map(i=>i.date||'9999').sort()[0];
     return earliest(a).localeCompare(earliest(b))||a.sourceRef.localeCompare(b.sourceRef);
   });
 }
@@ -68,7 +68,9 @@ export async function flyerRecoveryAction(db,action,body) {
       const item=row&&record(row);
       // A real staged flyer must exist. Imported/frozen proposal updates can be ignored
       // by the normal stage guard, so a file-save receipt alone cannot close this job.
-      if(item && (item.fields.Flyer_URL===receipt.url || (item.kind==='correction'&&item.changes.flyer===receipt.url)))resolved.add(receipt.targetId);
+      const source=row && JSON.parse(row.data);
+      if(item && (source.fields?.Flyer_URL===receipt.url || item.fields.Flyer_URL===receipt.url ||
+        (item.kind==='correction' && (source.changes?.flyer===receipt.url || item.changes.flyer===receipt.url))))resolved.add(receipt.targetId);
     }
     const attempts=(state.attempts||0)+1,done=state.targetIds.every(id=>resolved.has(id));
     const hours=body.outcome==='not_found'?48:attempts>=3?72:24;

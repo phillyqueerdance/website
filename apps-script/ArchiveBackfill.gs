@@ -1,5 +1,5 @@
 /**
- * QDP archive backfill v1.2.0. Requires Core v7.4.26, ArchiveReview v7.4.26,
+ * QDP archive backfill v1.3.0. Requires Core v7.4.26, ArchiveReview v7.4.26,
  * PublicData v7.4.22+, and the existing QDP_Apify_Import / scraper helpers.
  * Source collection never writes an event. Apply is an explicit Admin action.
  */
@@ -186,10 +186,10 @@ function qdpBackfillCatalog_(ss,sourceNames=null) {
 function qdpBackfillTarget_(catalog,sheet,eventId) {
   const event=catalog.byKey.get(qdpArchiveAdminEventKey_(sheet,eventId));
   if(!event||!qdpBackfillValidDate_(event.date))throw new Error('Choose a unique archived event with a valid start date. The selected match may have moved or changed.');
-  const {source,number}=event;
-  if(!source.formulas)source.formulas=source.range.getFormulas();
+  const live=catalog.read?catalog.read(event):event,{source,number}=live;
+  if(!live.formulas&&!source.formulas)source.formulas=source.range.getFormulas();
   const target={ss:source.ss,sheet:source.sheet,layout:source.layout,eventId,number,
-    row:event.row.slice(),formulas:source.formulas[number-1].slice()};
+    row:live.row.slice(),formulas:(live.formulas||source.formulas[number-1]).slice()};
   // Preview a missing edit-state column without touching the spreadsheet. If
   // saved, Core creates the same column under its normal write lock.
   if(!target.layout.headers.includes('QDP_EditState')) {
@@ -298,11 +298,53 @@ function qdpBackfillPage_(body) {
     needsPublish:!!qdpArchiveAdminRead_(QDP_ARCHIVE_ADMIN_.dirtyKey),descriptionRequests:review.rows.filter(r=>r[5]==='confirmed'&&qdpBackfillParse_(r[8],[]).includes('Description')&&!r[9]).length};
 }
 
+// Matching needs a small index; preview the current target and retain all save-time revision checks.
+function qdpBackfillWorkspaceCatalog_(ss,revision) {
+  if(!revision)return qdpBackfillCatalog_(ss);
+  const projection=qdpArchiveMemo_(revision,'backfill-candidates',()=>{
+    const catalog=qdpBackfillCatalog_(ss),posts=new Map();
+    for(const [code,events] of catalog.bySource)for(const e of events){if(!posts.has(e))posts.set(e,[]);posts.get(e).push(code);}
+    return [...catalog.byKey].map(([key,e])=>[key,e?[e.sheet,e.eventId,e.number,e.date,e.title,e.venueId,e.artistIds,posts.get(e)||[]]:null]);
+  });
+  const out={byDate:new Map(),bySource:new Map(),byKey:new Map()},sheets=new Map();
+  for(const [key,row] of projection){
+    if(!row){out.byKey.set(key,null);continue;}
+    const [sheet,eventId,number,date,title,venueId,artistIds,posts]=row,e={sheet,eventId,number,date,title,venueId,artistIds};
+    out.byKey.set(key,e);
+    if(qdpBackfillValidDate_(date)){
+      if(!out.byDate.has(date))out.byDate.set(date,[]);out.byDate.get(date).push(e);
+      for(const code of posts){if(!out.bySource.has(code))out.bySource.set(code,[]);out.bySource.get(code).push(e);}
+    }
+  }
+  out.read=e=>{
+    if(!sheets.has(e.sheet)){const sheet=ss.getSheetByName(e.sheet);sheets.set(e.sheet,{ss,sheet,layout:qdpArchiveLayout_(sheet)});}
+    const source=sheets.get(e.sheet),range=source.sheet.getRange(e.number,1,1,source.layout.width),row=range.getValues()[0];
+    if(String(row[source.layout.columns.eventId-1]||'').trim()!==e.eventId)throw new Error('This match moved. Refresh before saving.');
+    return {source,number:e.number,row,formulas:range.getFormulas()[0]};
+  };
+  return out;
+}
+function qdpBackfillWorkspaceLookups_(ss,revision) {
+  if(!revision)return qdpArchiveLookups_(ss);
+  return qdpArchiveMemo_(revision,'backfill-lookups',()=>{
+    const all=qdpArchiveLookups_(ss),out={signature:all.signature};
+    for(const [type,dir] of [['artists','artistById'],['venue','venueById']]){
+      const lookup=all[type],entities={};
+      for(const [id,e] of Object.entries(lookup.core[dir]))entities[id]={stage:e.stage,name:e.name,publicName:e.publicName,keywordExclusion:e.keywordExclusion};
+      out[type]={type,sharedAliases:lookup.sharedAliases,core:{[dir]:entities}};
+    }
+    return out;
+  });
+}
+
 function qdpBackfillWorkspace_(body,review,posts,runs,sourceByKey) {
   const offset=Math.max(0,Math.floor(Number(body.offset)||0));
-  const rows=review.rows.slice(offset,offset+QDP_BACKFILL_.workspaceRows);
-  const catalog=rows.length?qdpBackfillCatalog_(review.ss):null;
-  const lookups=rows.length?qdpArchiveLookups_(review.ss):null;
+  const revision=typeof qdpArchiveProjectionKey_==='function'?qdpArchiveProjectionKey_(review.ss):'';
+  if(offset && body.afterKey && review.rows[offset-1]?.[0]!==body.afterKey)throw new Error('The backfill queue moved. Refresh to continue; your queued edits are retained.');
+  const limit=Math.max(1,Math.min(QDP_BACKFILL_.workspaceRows,Number(body.limit)||QDP_BACKFILL_.workspaceRows));
+  const rows=review.rows.slice(offset,offset+limit);
+  const catalog=rows.length?qdpBackfillWorkspaceCatalog_(review.ss,revision):null;
+  const lookups=rows.length?qdpBackfillWorkspaceLookups_(review.ss,revision):null;
   const items=rows.map(row=>qdpBackfillPublicReview_(row,sourceByKey,catalog,lookups,true));
   const sources={},targets={};
   for(const item of items) {
@@ -317,7 +359,7 @@ function qdpBackfillWorkspace_(body,review,posts,runs,sourceByKey) {
     }
   }
   const nextOffset=offset+rows.length;
-  return {workflowVersion:2,items,sources,targets,total:review.rows.length,nextOffset:nextOffset<review.rows.length?nextOffset:null,
+  return {workflowVersion:2,sourceRevision:revision,items,sources,targets,total:review.rows.length,nextOffset:nextOffset<review.rows.length?nextOffset:null,
     indexSignature:lookups?.signature||'',sourceCount:posts.rows.length,
     runs:runs.rows.map(row=>({id:row[0],coverage:qdpBackfillParse_(row[1],{})})),
     needsPublish:!!qdpArchiveAdminRead_(QDP_ARCHIVE_ADMIN_.dirtyKey)};

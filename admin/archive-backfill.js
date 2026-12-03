@@ -130,7 +130,7 @@
     controls.Save.disabled = state.busy || !count;
     controls.Import.disabled = state.busy || !state.workspace;
     controls.Drafts.disabled = state.busy || !state.workspace;
-    controls.SavedChoices.hidden = !savedChoices().length;
+    controls.SavedChoices.hidden = !savedChoices().length && state.workspace?.nextOffset==null;
     controls.SavedChoices.disabled = state.busy;
     controls.Publish.hidden = !state.workspace?.needsPublish;
     const failed = state.importJob && state.importJob.next < state.importJob.batches.length;
@@ -190,9 +190,15 @@
 
   async function readWorkspace() {
     const workspace = {items: [], sources: new Map(), targets: new Map()};
-    let offset = 0;
-    do {
-      const part = await api.request('admin.backfill.bootstrap', {workspace: true, offset});
+    await appendWorkspace(workspace,0,PAGE_SIZE);
+    state.workspace=workspace;state.searchCache.clear();
+    renderCoverage(workspace.runs);
+    // Restore pending edits from other pages after an explicit refresh.
+    if(pendingDrafts().some(d=>!workspace.items.some(i=>i.key===d.key)) || filtered()) await moreWorkspace(Infinity);
+  }
+  function filtered(){return !!(controls.Query.value||controls.Queue.value||controls.State.value||controls.Missing.checked);}
+  async function appendWorkspace(workspace,offset,limit) {
+      const part=await api.request('admin.backfill.bootstrap',{workspace:true,offset,limit,afterKey:workspace.items.at(-1)?.key});
       if (part.workflowVersion !== 2) {
         throw new Error('Install ArchiveBackfill.gs v1.1.0 and update the existing Apps Script deployment to use batch review.');
       }
@@ -202,12 +208,8 @@
       workspace.sourceCount = part.sourceCount;
       workspace.runs = part.runs;
       workspace.needsPublish = part.needsPublish;
-      offset = part.nextOffset;
-    } while (offset !== null);
-
-    state.workspace = workspace;
-    state.searchCache.clear();
-    for (const item of workspace.items) {
+      workspace.nextOffset=part.nextOffset;workspace.total=part.total;workspace.sourceRevision=part.sourceRevision;
+    for (const item of part.items) {
       item.searchText = normalized([
         ...Object.values(item.fields), item.targetEventId, ...item.matches.map(match => match.eventId),
         ...item.postKeys.map(key => {
@@ -227,7 +229,13 @@
         (latest && latest.revision !== draft.target.revision);
       if (draft.stale) state.errors.set(item.key, 'This review changed. Check the current match before saving.');
     }
-    renderCoverage(workspace.runs);
+  }
+  async function moreWorkspace(needed) {
+    const w=state.workspace;
+    while(w && w===state.workspace && w.nextOffset!=null && (needed===Infinity||visibleItems().length<needed)){
+      if(!w.loading)w.loading=appendWorkspace(w,w.nextOffset,needed===Infinity?250:45).finally(()=>{w.loading=null;});
+      await w.loading;
+    }
   }
 
   async function refresh() {
@@ -271,19 +279,19 @@
     for (const item of visible.slice(state.offset, state.offset + PAGE_SIZE)) {
       controls.Items.append(renderCard(item));
     }
-    if (!visible.length) controls.Items.append(node('p', 'backfill-empty', 'No proposals match this view.'));
-    controls.Counts.textContent = state.workspace.sourceCount + ' source posts · ' + visible.length + ' proposals in this view';
+    if (!visible.length) controls.Items.append(node('p', 'backfill-empty', state.workspace.nextOffset!=null?'Searching the remaining proposals…':'No proposals match this view.'));
+    controls.Counts.textContent = state.workspace.sourceCount + ' source posts · ' + visible.length + ' proposals in this view' + (state.workspace.nextOffset!=null?' · '+state.workspace.items.length+' of '+state.workspace.total+' loaded':'');
     controls.Page.textContent = visible.length
-      ? (state.offset + 1) + '–' + Math.min(state.offset + PAGE_SIZE, visible.length) + ' of ' + visible.length
+      ? (state.offset + 1) + '–' + Math.min(state.offset + PAGE_SIZE, visible.length) + ' of ' + (filtered()?visible.length:(state.workspace.total??visible.length))
       : '0 proposals';
     controls.Previous.disabled = state.offset === 0;
-    controls.Next.disabled = state.offset + PAGE_SIZE >= visible.length;
+    controls.Next.disabled = state.offset + PAGE_SIZE >= visible.length && state.workspace.nextOffset==null;
     const descriptions = state.workspace.items.filter(hasDescriptionRequest);
     const ready = descriptions.filter(descriptionReady).length;
     const requests = descriptions.length - ready;
-    controls.RequestsNote.textContent = requests + ' awaiting drafts · ' + ready + ' ready for review';
-    controls.Requests.disabled = !requests;
-    controls.ReviewDrafts.hidden = !ready;
+    controls.RequestsNote.textContent = requests + ' awaiting drafts · ' + ready + ' ready for review'+(state.workspace.nextOffset!=null?' on loaded pages':'');
+    controls.Requests.disabled = !requests && state.workspace.nextOffset==null;
+    controls.ReviewDrafts.hidden = !ready && state.workspace.nextOffset==null;
     renderToolbar();
   }
 
@@ -849,6 +857,7 @@
         }
         if (!drafts.length || drafts.length > 500) throw new Error('Choose a description file with 1 to 500 drafts.');
 
+        await moreWorkspace(Infinity);
         const items = new Map(state.workspace.items.map(item => [item.key, item]));
         const labels = new Map(), seen = new Set();
         let batch = [], bytes = 0;
@@ -964,19 +973,23 @@
     render();
   });
   controls.Save.addEventListener('click', saveAll);
-  controls.SavedChoices.addEventListener('click', () => {
+  controls.SavedChoices.addEventListener('click', () => busy(async () => {
+    try {await moreWorkspace(Infinity);}catch(error){saveNotice(error.message,true);return;}
     for (const item of savedChoices()) queue(item, draftFor(item), 'confirmed');
     saveNotice('Saved approvals queued for review and saving.');
     render();
-  });
-  function resetView() { state.offset = 0; render(); }
+  }));
+  async function resetView() {state.offset=0;try {if(filtered())await moreWorkspace(Infinity);render();}catch(error){notice(error.message,true);}}
   controls.Query.addEventListener('input', () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(resetView, 120);
   });
   for (const name of ['Queue', 'State', 'Missing']) controls[name].addEventListener('change', resetView);
   controls.Previous.addEventListener('click', () => { state.offset = Math.max(0, state.offset - PAGE_SIZE); render(); });
-  controls.Next.addEventListener('click', () => { state.offset += PAGE_SIZE; render(); });
+  controls.Next.addEventListener('click', () => busy(async () => {
+    try {const next=state.offset+PAGE_SIZE;await moreWorkspace(next+PAGE_SIZE);state.offset=next;}
+    catch(error){notice(error.message,true);}
+  }).then(render));
   controls.Requests.addEventListener('click', () => busy(async () => {
     try {
       const data = await api.request('admin.backfill.requests');

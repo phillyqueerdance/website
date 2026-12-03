@@ -1,5 +1,5 @@
 /**
- * Queer Dance Philly — Archive Updates v7.4.26
+ * Queer Dance Philly — Archive Updates v7.4.36
  * ArchiveReview.gs: Archive ID review, Admin Archive Updates, saved rejects,
  * approvals, resumable jobs, and artist-indicator recalculation.
  * Install with Core.gs and Imports.gs v7.4.24; keep PublicData.gs v7.4.22.
@@ -1273,21 +1273,70 @@ function qdpArchiveAdminSearchNormalize_(value) {
     .replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
-function qdpArchiveAdminSearchEvents_(ss, query, groups) {
-  const needle = qdpArchiveAdminSearchNormalize_(query);
+// Spreadsheet revision catches writes outside Admin; the lock/edit generation
+// makes changes visible immediately. Missing/evicted cache always rebuilds.
+function qdpArchiveInvalidateProjection_() {
+  try {CacheService.getScriptCache().put('qdp:archive:epoch',Utilities.getUuid(),21600);} catch (_) {}
+}
+function qdpArchiveProjectionKey_(ss) {
+  try {
+    const cache=CacheService.getScriptCache(),stamp=+DriveApp.getFileById(ss.getId()).getLastUpdated();
+    if(!stamp)return '';
+    let epoch=cache.get('qdp:archive:epoch');
+    if(!epoch){epoch=Utilities.getUuid();cache.put('qdp:archive:epoch',epoch,21600);}
+    return qdpArchiveDigest_(ss.getId()+':'+stamp+':'+epoch);
+  } catch (_) {return '';}
+}
+function qdpArchiveMemo_(revision,label,build) {
+  if(!revision)return build();
+  const key='qdp:index:2:'+revision+':'+qdpArchiveDigest_(label),cache=CacheService.getScriptCache();
+  const revive=(_,v)=>v&&typeof v==='object'&&v._qdpRegexp?new RegExp(v._qdpRegexp[0],v._qdpRegexp[1]):v;
+  try {
+    const head=JSON.parse(cache.get(key)||'null');
+    if(head && head.n>0 && head.n<=128){
+      const keys=Array.from({length:head.n},(_,i)=>key+':'+head.id+':'+i),parts=cache.getAll(keys);
+      if(keys.every(k=>typeof parts[k]==='string'))return JSON.parse(Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(keys.map(k=>parts[k]).join('')),'application/gzip')).getDataAsString('UTF-8'),revive);
+    }
+  } catch (_) {}
+  const value=build();
+  try {
+    const json=JSON.stringify(value,(_,v)=>v instanceof RegExp?{_qdpRegexp:[v.source,v.flags]}:v);
+    const data=Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(json,'application/json')).getBytes()),n=Math.ceil(data.length/70000);
+    if(n<=128){
+      const id=Utilities.getUuid(),parts={};for(let i=0;i<n;i++)parts[key+':'+id+':'+i]=data.slice(i*70000,(i+1)*70000);
+      cache.putAll(parts,600);cache.put(key,JSON.stringify({id,n}),600);
+    }
+  } catch (_) {}
+  return value;
+}
+function qdpArchiveAdminSearchEvents_(ss,query,groups) {
+  const needle=qdpArchiveAdminSearchNormalize_(query),rev=qdpArchiveProjectionKey_(ss);
+  const hits=qdpArchiveMemo_(rev,'query:'+needle,()=>{
+    const rows=qdpArchiveMemo_(rev,'searchable-rows',()=>qdpArchiveSearchProjection_(ss)),seen=new Set(),hits=[];
+    for(const row of rows) {
+      if(!row[5].includes(needle))continue;
+      const key=qdpArchiveAdminEventKey_(row[0],row[1]);
+      if(row[1] && seen.has(key))continue;
+      seen.add(key);hits.push(row.slice(0,5));
+    }
+    return hits.sort((a,b)=>b[4].localeCompare(a[4])||a[0].localeCompare(b[0])||a[2]-b[2]);
+  });
+  return hits.map(([sheet,eventId,sourceRow,title,date])=>({sheet,eventId,sourceRow,title,date,
+    proposals:(groups.get(qdpArchiveAdminEventKey_(sheet,eventId))?.proposals||[]).slice()}));
+}
+
+function qdpArchiveSearchProjection_(ss) {
   const references = qdpArchiveAdminReferences_();
   const names = Object.fromEntries(Object.entries(references)
     .map(([kind, profiles]) => [kind, new Map(profiles.map(profile => [profile.id, profile.name]))]));
-  const events = [], seen = new Set();
+  const events = [];
   qdpArchiveSheets_(ss).forEach(name => {
-    const source = qdpArchiveAdminSource_(ss, name), c = source.layout.columns;
+    const source=qdpArchiveAdminSource_(ss,name,true),c=source.layout.columns;
     const searchable = source.headers.map((header, i) => /^_?QDP.*(?:State|Meta)/i.test(header) ? -1 : i).filter(i => i >= 0);
     const dateColumns = source.headers.map((header, i) => /^(?:Start|End)\s*Date$/.test(header) ? i : -1).filter(i => i >= 0);
     source.rows.slice(1).forEach((row, index) => {
       const eventId = String(row[c.eventId - 1] || '').trim(), title = String(row[c.title - 1] || '');
       if (!eventId && !title && !String(row[c.description - 1] || '').trim()) return;
-      const key = qdpArchiveAdminEventKey_(name, eventId);
-      if (eventId && seen.has(key)) return;
       const labels = [];
       [['venue', 'venue'], ['artists', 'artist'], ['collectives', 'collective'], ['party', 'party']].forEach(([field, kind]) => {
         qdpArchiveIds_(row[c[field] - 1]).forEach(id => { const label = names[kind] && names[kind].get(id); if (label) labels.push(label); });
@@ -1296,15 +1345,9 @@ function qdpArchiveAdminSearchEvents_(ss, query, groups) {
         ? qdpArchiveAdminDate_(row[i]) : '');
       const haystack = qdpArchiveAdminSearchNormalize_(
         searchable.map(i => row[i] == null ? '' : row[i]).concat(dates, labels, name).join('\n'));
-      if (!haystack.includes(needle)) return;
-      if (eventId) seen.add(key);
-      const group = groups.get(key);
-      events.push({eventId, title: title || eventId || 'Untitled event', sheet: name, sourceRow: index + 2,
-        date: qdpArchiveAdminDate_(row[c.start - 1]), description: String(row[c.description - 1] || ''),
-        proposals: group ? group.proposals.slice() : []});
+      events.push([name,eventId,index+2,title||eventId||'Untitled event',qdpArchiveAdminDate_(row[c.start-1]),haystack]);
     });
   });
-  events.sort((a, b) => b.date.localeCompare(a.date) || a.sheet.localeCompare(b.sheet) || a.sourceRow - b.sourceRow);
   return events;
 }
 
@@ -1381,12 +1424,15 @@ function qdpArchiveAdminEventRevision_(target) {
   return qdpArchiveDigest_(JSON.stringify([target.layout.name, target.eventId, target.layout.headers, values, target.formulas]));
 }
 
-function qdpArchiveAdminSource_(ss, name) {
+function qdpArchiveAdminSource_(ss, name, readOnly=false) {
   const reads = qdpArchiveRequest_(ss);
-  if (reads.sources.has(name)) return reads.sources.get(name);
+  if (reads.sources.has(name)) {
+    const prior=reads.sources.get(name);
+    if(readOnly || !prior.projectionOnly || prior.headers.includes('QDP_EditState'))return prior;
+  }
   const sheet = ss.getSheetByName(name);
   if (!sheet) throw new Error('This event source is no longer available. Refresh Archive Updates.');
-  qdpEnsureEventEditState_(sheet);
+  if(!readOnly)qdpEnsureEventEditState_(sheet);
   const range = sheet.getDataRange(), rows = range.getValues();
   const layout = qdpArchiveLayout_(sheet, rows[0]), byId = new Map();
   rows.slice(1).forEach((row, i) => {
@@ -1394,7 +1440,7 @@ function qdpArchiveAdminSource_(ss, name) {
     if (!byId.has(id)) byId.set(id, []);
     byId.get(id).push({row, number: i + 2});
   });
-  const source = {sheet, layout, rows, headers: layout.headers, byId, formulas: null, range};
+  const source = {sheet, layout, rows, headers: layout.headers, byId, formulas: null, range,projectionOnly:readOnly};
   reads.sources.set(name, source);
   return source;
 }

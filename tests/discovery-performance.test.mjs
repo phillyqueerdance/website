@@ -137,3 +137,22 @@ test('unrelated payload changes and double-click retries cannot overwrite journa
  const first=await op(db,'work.save',body),recovered=await op(db,'work.save',body);assert.equal(first.version,recovered.version);assert.equal(recovered.recovered,true);
  await assert.rejects(()=>op(db,'work.save',{...body,value:'different'}),/changed/);
 });
+
+test('modern journal status excludes media and per-item history; paging is revision-bound and cleanup preserves recovery inputs',async()=>{
+ const db=sqliteD1(),runId='journal',prefix='pipeline:'+runId+':',old='2026-01-01T00:00:00Z';
+ const write=(key,value,version=0)=>op(db,'work.save',{runId,key,value,version,format:2});
+ await write('metrics:1000','metrics');await write('inputs:1','retained for recovery');await write('inputs:0','discarded');await write('media:1','recent uncommitted');
+ for(let i=2;i<=11;i++)await write('media:'+i,'image-'+i);
+ await db.prepare('UPDATE discovery_meta SET updated_at=? WHERE key IN (?,?)').bind(old,prefix+'inputs:0',prefix+'inputs:1').run();
+ const state={phase:'review',progress:{delivered:{a:1,b:2}},coverage:{complete:false}},manifest={metrics:{parts:['metrics:1000'],nextIndex:1001},inputs:{parts:['inputs:1']},media:{parts:Array.from({length:10},(_,i)=>'media:'+(i+2))}};
+ await write('state:0',{state,manifest});
+ const small=await op(db,'work.read',{runId,format:2,statusOnly:true,sections:['metrics']});
+ assert.deepEqual(small.records.map(x=>x.key).sort(),['metrics:1000','state:0']);const summary=small.records.find(r=>r.key==='state:0').value;
+ assert.equal(summary.state.deliveredCount,2);assert.equal(summary.state.progress,undefined);assert.equal(summary.manifest.media,undefined);
+ assert.equal(await meta(db,prefix+'inputs:0'),null);assert.ok(await meta(db,prefix+'inputs:1'));assert.ok(await meta(db,prefix+'media:1'));
+ assert.equal((await write('media:1','different')).occupied,true);
+ const first=await op(db,'work.read',{runId,format:2,sections:['media']});assert.equal(first.nextOffset,8);
+ const last=await op(db,'work.read',{runId,format:2,sections:['media'],offset:first.nextOffset,rootVersion:first.rootVersion});assert.equal(last.records.length,2);
+ await write('state:0',{state:{...state,phase:'finished'},manifest},1);
+ await assert.rejects(()=>op(db,'work.read',{runId,format:2,sections:['media'],offset:8,rootVersion:first.rootVersion}),/revision changed/);
+});

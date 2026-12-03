@@ -409,8 +409,7 @@ entries in parallel groups of ten and applying approved corrections. It then run
 one normal Pull for ID matching and refreshes public data once for the selection.
 With DiscoveryInbox.gs v7.4.34 deployed, the owner's approved imports require only a nonblank Title and valid StartDate/StartTime/EndDate/EndTime. Location, lineup, description, flyer and optional IDs may be blank; missing optional details must never prevent writing the event to Calendar. A failed optional flyer save is an explicit warning. This does not relax the qualification, factual-copy or flyer-search rules for automated recommendations above. Existing authorization, duplicate prevention, valid date/time range checks and import receipts still apply. Per-item failures retain their progress and
 stable Calendar creation IDs for safe retry. Initial rows stay unpublished until
-Calendar creation is confirmed. Older installations keep their existing importer until the matching Apps Script replacement is deployed. Existing Push/Pull remain direct.
-Archive Review is separate.
+Calendar creation is confirmed. Older installations keep their existing importer until the matching Apps Script replacement is deployed. Existing Push/Pull remain direct. With DiscoveryInbox.gs v7.4.36, Add selected tracks receipt reconciliation, the Calendar Pull, live publication, and archive publication separately. Resume the same selection after an interruption; finished phases are acknowledged from the receipt. Archive Review is separate.
 
 ## Delivery integrity and review boundaries
 

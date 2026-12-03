@@ -25,6 +25,7 @@ function publisher(source) {
     ScriptApp: { getScriptId: () => 'test-script' },
     PropertiesService: { getScriptProperties: () => ({ getProperty: key => properties.get(key),
       setProperty: (key, value) => properties.set(key, value) }) },
+    qdpAcquireWriteLock_: () => { assert.equal(locks,0); locks++; return () => { locks--; }; },
     LockService: { getScriptLock: () => ({ waitLock() { locks++; }, releaseLock() { locks--; } }) },
     Utilities: { newBlob: value => ({ getBytes: () => Buffer.from(value) }),
       DigestAlgorithm: { SHA_256: 'SHA_256' },
