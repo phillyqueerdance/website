@@ -9,9 +9,7 @@ export const SETTINGS = Object.freeze({
   postsPerProfile: 3, overlapHours: 6, maxDailyActorChargeUsd: 0.59,
   inspectEdits: false, timezone: "America/New_York",
   venues: [
-    { name: "Val's", urls: ["https://valslesbianbar.com/events", "https://valslesbianbar.com/calendar.html"] },
-    { name: "Dolphin Tavern", urls: ["https://www.dolphinphillyinfo.com/upcoming-events"] },
-    { name: "Warehouse on Watts", urls: ["https://www.wowphilly.com/events"] }
+    { name: "Val's", urls: ["https://valslesbianbar.com/events", "https://valslesbianbar.com/calendar.html"] }
   ]
 });
 

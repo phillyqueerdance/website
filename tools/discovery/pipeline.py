@@ -273,11 +273,13 @@ class Pipeline:
         with self.stage('media_preprocessing'):
             self.data['media'] = prepare_media(new, self.directory / 'media', self.metrics)
         with self.stage('venue_comparison'):
-            previous = {key: self.api('venues.read', {'source': key})['state'] for key in ('vals','dolphin','wow')}
-            result = venue_result if venue_result is not None else VENUES.collect_all({k: (v or {}).get('value', {}) for k, v in previous.items()}, stats=self.metrics)
+            previous = {key: self.api('venues.read', {'source': key})['state'] for key in VENUES.VENUE_SOURCES}
+            result = venue_result if venue_result is not None else VENUES.collect_all(stats=self.metrics)
             comparisons = {}
             for venue in result['venues']:
-                key = venue['key']; old = previous.get(key) or {'version': 0, 'value': {}}
+                key = venue['key']
+                if key not in previous: continue
+                old = previous[key] or {'version': 0, 'value': {}}
                 comparisons[key] = {'version': old['version'], 'source': venue.get('source'), 'venue': venue.get('venue'),
                     **compare_schedule(venue, old['value'])}
             self.data['venues'] = comparisons
@@ -321,9 +323,10 @@ class Pipeline:
         return {'reviewInputs': str(self.directory / 'ai-review-inputs.json'), 'publicSources': self.metrics['aiReviewWorkload']['publicSources']}
 
     def export_review_inputs(self):
+        venues = active_venues(self.data['venues'])
         payload = {'runId': self.run_id, 'posts': self.data['inputs']['posts'], 'media': self.data['media'],
-                   'venues': {key: {k: v for k, v in value.items() if k != 'next'} for key, value in self.data['venues'].items()},
-                   'searchPlan': search_plan(self.data['venues']), 'noKeywordFiltering': True,
+                   'venues': {key: {k: v for k, v in value.items() if k != 'next'} for key, value in venues.items()},
+                   'searchPlan': search_plan(venues), 'noKeywordFiltering': True,
                    'reviewContract': {'postReviews': 'One per new post: key, captionReviewed, flyerOutcome, reviewedSheets, fullResolutionVisuals, acknowledgedUnavailable.',
                     'flyers': 'Verified original visualId plus candidateIndex/correctionIndex, or recoveryId and targetIds from flyerRecovery. Each chosen flyer requires a full-resolution inspection. Recovery only supplies artwork; retain the saved event facts.',
                     'facts': 'Supply edition date, source URLs, aliases and existing EventID when known. Undated leads cannot establish absence.',
@@ -464,6 +467,7 @@ class Pipeline:
         review = review if review is not None else self.data.get('review')
         if review is None: raise ValueError('A completed AI review is required.')
         self.restore_media()
+        venues = active_venues(self.data['venues'])
         self.data['review'] = review; self.save()
         if self.state.get('reviewInputsReadyAt'):
             self.metrics['aiReviewWallSeconds'] = (datetime.now(timezone.utc) - datetime.fromisoformat(self.state['reviewInputsReadyAt'])).total_seconds()
@@ -512,7 +516,7 @@ class Pipeline:
                     'flyer_outcome': r['flyerOutcome'], 'visual_review': r})
             for group in chunks(markers, 30): self.api('posts.save', {'posts': group})
             receipts = review.get('venueReviews', [])
-            for key, comparison in self.data['venues'].items():
+            for key, comparison in venues.items():
                 if comparison['status'] == 'unavailable': continue
                 for receipt in receipts:
                     if receipt.get('source') == key:
@@ -529,14 +533,15 @@ class Pipeline:
         self.metrics['elapsedWallSeconds'] = (datetime.now(timezone.utc) - datetime.fromisoformat(self.state['startedAt'])).total_seconds()
         self.state['phase'] = 'complete'
         complete_searches = {r.get('id') for r in review.get('searchReceipts', []) if r.get('completed')}
-        missing_searches = [q['id'] for q in search_plan(self.data['venues']) if q['id'] not in complete_searches]
-        venue_missing = sum(not entry.get('reviewed') for v in self.data['venues'].values() for entry in v.get('next', {}).get('entries', {}).values())
+        missing_searches = [q['id'] for q in search_plan(venues) if q['id'] not in complete_searches]
+        venue_missing = sum(not entry.get('reviewed') for v in venues.values() for entry in v.get('next', {}).get('entries', {}).values())
+        venue_unavailable = [key for key, v in venues.items() if v['status'] == 'unavailable']
         active_flyer_errors = [error for error in self.state.get('flyerErrors', []) if not error.get('resolvedAt')]
         recovery_pending = [key for key, result in self.state['progress'].get('completedRecoveryJobs', {}).items() if result.get('status') != 'saved']
         self.state['coverage'].update({'flyerRecoveryPending': recovery_pending, 'flyerRecoveryIssues': payload.get('recoveryIssues', []), 'missingSearches': missing_searches, 'unreviewedVenueEntries': venue_missing,
-            'venueUnavailable': [key for key, v in self.data['venues'].items() if v['status'] == 'unavailable'],
+            'venueUnavailable': venue_unavailable,
             'flyerPreservationErrors': active_flyer_errors,
-            'complete': not active_flyer_errors and not payload.get('recoveryIssues') and not missing_searches and not venue_missing and not coverage['unavailableMedia'] and not any(v['status'] == 'unavailable' for v in self.data['venues'].values())})
+            'complete': not active_flyer_errors and not payload.get('recoveryIssues') and not missing_searches and not venue_missing and not coverage['unavailableMedia'] and not venue_unavailable})
         self.save(); self.run_summary('delivered' if self.state['coverage']['complete'] else 'delivered_with_coverage_gaps')
         self.patch_checkpoint({'activeRun': None, 'last_completed_review_at': NOW(),
             'last_review_status': 'delivered' if self.state['coverage']['complete'] else 'delivered_with_coverage_gaps',
@@ -611,11 +616,16 @@ def merge_matches(snapshots):
     return result
 
 
+def active_venues(venues):
+    # Resumed journals can still contain retired venue checks. Preserve their history.
+    return {key: value for key, value in venues.items() if key in VENUES.VENUE_SOURCES}
+
+
 def search_plan(venues):
     # Broader discovery, news and mentions run in the separate daily report.
     return [{'id': 'venue_gap_' + key, 'query': (value.get('venue') or key) + ' Philadelphia upcoming DJ events lineup',
              'purpose': 'Resolve this unavailable official venue source using free public evidence.'}
-            for key, value in venues.items() if key in ('vals', 'dolphin', 'wow') and value.get('status') == 'unavailable']
+            for key, value in active_venues(venues).items() if value.get('status') == 'unavailable']
 
 
 def main():

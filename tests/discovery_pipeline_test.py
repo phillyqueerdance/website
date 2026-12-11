@@ -148,18 +148,46 @@ class DiscoveryPipelineTest(unittest.TestCase):
         current = {'status': 'collected', 'events': [{'url': 'https://public.example/party', 'status': 'incomplete', 'error': '403'}]}
         result = compare_schedule(current); self.assertEqual(result['entries'][0]['change'], 'unavailable')
         self.assertEqual(len(result['next']['entries']), 0)
-    def test_admin_search_plan_only_resolves_specific_venue_gaps(self):
-        venues = {key: {'venue': name, 'status': 'collected'} for key, name in
-                  [('vals', "Val's"), ('dolphin', 'Dolphin Tavern'), ('wow', 'Warehouse on Watts')]}
+    def test_admin_search_plan_ignores_retired_venue_gaps(self):
+        venues = {'vals': {'venue': "Val's", 'status': 'collected'},
+                  'dolphin': {'status': 'unavailable'}, 'wow': {'status': 'unavailable'},
+                  'unapproved': {'status': 'unavailable'}}
         self.assertEqual(search_plan(venues), [])
-        venues['dolphin']['status'] = 'unavailable'
-        venues['unapproved'] = {'venue': 'Other venue', 'status': 'unavailable'}
+        venues['vals']['status'] = 'unavailable'
         plan = search_plan(venues)
-        self.assertEqual([query['id'] for query in plan], ['venue_gap_dolphin'])
-        self.assertIn('Dolphin Tavern', plan[0]['query'])
-        venues['vals']['status'] = venues['wow']['status'] = 'unavailable'
-        self.assertEqual({query['id'] for query in search_plan(venues)},
-                         {'venue_gap_vals', 'venue_gap_dolphin', 'venue_gap_wow'})
+        self.assertEqual([query['id'] for query in plan], ['venue_gap_vals'])
+        self.assertIn("Val's", plan[0]['query'])
+
+    def test_review_checks_only_vals_and_preserves_retired_venue_history_on_resume(self):
+        endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load()
+        retired = {'dolphin': {'version': 4, 'status': 'unavailable', 'next': {'entries': {}}},
+                   'wow': {'version': 3, 'status': 'needs_review', 'next': {'entries': {'past': {'reviewed': False}}}}}
+        endpoint.venues.update({key: {'version': comparison['version'], 'value': copy.deepcopy(comparison['next'])}
+                                for key, comparison in retired.items()})
+        old_venues = copy.deepcopy(endpoint.venues)
+        with patch('pipeline.VENUES.fetch', side_effect=[
+            '<script src="/assets/index-test.js"></script>',
+            'VITE_SUPABASE_URL:"https://calendar.example",VITE_SUPABASE_ANON_KEY:"public-key"',
+            '[{"content":{"events":[]}}]',
+        ]) as fetch:
+            pipeline.prepare([])
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [
+            'https://valslesbianbar.com/events', 'https://valslesbianbar.com/assets/index-test.js',
+            'https://calendar.example/rest/v1/vals_site_documents?select=content,revision&id=eq.published',
+        ])
+        self.assertEqual(set(pipeline.data['venues']), {'vals'})
+        pipeline.data['venues'].update(copy.deepcopy(retired)); pipeline.save()
+        resumed = Pipeline({}, self.directory, 'test', endpoint).load()
+        resumed.export_review_inputs()
+        self.assertEqual(set(json.loads((self.directory / 'ai-review-inputs.json').read_text())['venues']), {'vals'})
+        report = resumed.finish({'postReviews': []})
+        self.assertTrue(report['coverage']['complete'])
+        self.assertEqual(report['coverage']['venueUnavailable'], [])
+        self.assertEqual(report['coverage']['unreviewedVenueEntries'], 0)
+        self.assertEqual([(action, body['source']) for action, body in endpoint.calls if action.startswith('venues.')],
+                         [('venues.read', 'vals'), ('venues.save', 'vals')])
+        self.assertEqual({key: endpoint.venues[key] for key in retired}, old_venues)
+        self.assertEqual({key: resumed.data['venues'][key] for key in retired}, retired)
     def test_journal_recovers_last_committed_generation_after_failed_publish(self):
         endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load()
         pipeline.data['inputs'] = {'text': 'old' * 40000}; pipeline.save()
@@ -202,8 +230,7 @@ class DiscoveryPipelineTest(unittest.TestCase):
             'contactSheets': contact_sheets([visual], self.directory)}
         with patch('pipeline.prepare_media', return_value=media):
             pipeline.prepare([{'id': 'new', 'post_url': 'https://www.instagram.com/p/NEW/', 'image_url': 'https://public.example/flyer.png'}],
-                {'venues': [{'key': 'vals', 'status': 'collected', 'events': []}, {'key': 'wow', 'status': 'collected', 'events': []},
-                            {'key': 'dolphin', 'status': 'embedded_feed'}]})
+                {'venues': [{'key': 'vals', 'status': 'collected', 'events': []}]})
         review = {'candidates': [{'title': 'Party', 'date': '2099-12-19', 'end_date': '2099-12-20', 'start': '22:00', 'end': '02:00',
                     'location': 'Venue', 'lineup': 'DJ Test', 'source_url': 'https://www.instagram.com/p/NEW/', 'description': 'Verified event-specific copy.'}],
                   'postReviews': [{'key': 'ig:NEW', 'captionReviewed': True, 'flyerOutcome': 'saved', 'reviewedSheets': ['contact-001'],
