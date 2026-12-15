@@ -194,7 +194,7 @@ export async function performanceAction(db, action, body, apps) {
   if(action==='config.collection.update') {
     // Explicit owner-directed collection maintenance only. No actor, budget,
     // cutoff, credentials, decisions, snapshot or import settings are writable.
-    const allowed=['action','version','postsPerProfile','usernames','following'];
+    const allowed=['action','version','postsPerProfile','usernames','following','appendOnly'];
     if(!body || Object.keys(body).some(key=>!allowed.includes(key)) || !Number.isInteger(body.version))throw new Error('Invalid collection configuration update.');
     const prior=await meta(db,'config');
     if(!prior || body.version!==prior.version)throw new Error('This collection configuration changed. Reload before applying an update.');
@@ -204,12 +204,16 @@ export async function performanceAction(db, action, body, apps) {
     if(body.postsPerProfile!==undefined)value.settings={...value.settings,postsPerProfile:5};
     if(body.usernames!==undefined) {
       const names=body.usernames;
-      if(!Array.isArray(names)||!names.length||names.length>5000||names.some(name=>typeof name!=='string'||!/^[a-z0-9._]{1,30}$/.test(name))||new Set(names).size!==names.length)throw new Error('Supply a complete, unique Instagram username roster.');
+      if(!Array.isArray(names)||!names.length||names.length>1000||names.some(name=>typeof name!=='string'||!/^[a-z0-9._]{1,30}$/.test(name))||new Set(names).size!==names.length)throw new Error('Supply unique valid Instagram usernames within the collection limit.');
       const source=body.following;
-      if(!source||source.account!=='queerdancephilly'||source.complete!==true||source.count!==names.length||!Number.isFinite(Date.parse(source.collectedAt))||typeof source.runId!=='string'||!validRun(source.runId))throw new Error('A complete QDP following-list receipt is required.');
-      value.usernames=[...names];
-      value.rosterRefresh={account:source.account,complete:true,count:source.count,collectedAt:source.collectedAt,runId:source.runId,updatedAt:now()};
-    } else if(body.following!==undefined)throw new Error('A following receipt requires its roster.');
+      if(body.appendOnly!==undefined&&typeof body.appendOnly!=='boolean')throw new Error('Choose a valid append-only mode.');
+      if(!source||source.account!=='queerdancephilly'||typeof source.complete!=='boolean'||(!source.complete&&body.appendOnly!==true)||source.count!==names.length||!Number.isFinite(Date.parse(source.collectedAt))||typeof source.runId!=='string'||!validRun(source.runId))throw new Error('A complete QDP following-list receipt is required for replacement; partial evidence may only add profiles.');
+      value.usernames=body.appendOnly?[...new Set([...prior.value.usernames,...names])]:[...names];
+      if(value.usernames.length>1000)throw new Error('The approved actor supports up to 1000 profiles.');
+      value.rosterRefresh={account:source.account,complete:source.complete,appendOnly:body.appendOnly===true,count:source.count,rosterCount:value.usernames.length,
+        observedCount:Number.isInteger(source.observedCount)&&source.observedCount>=source.count?source.observedCount:null,
+        addedCount:value.usernames.filter(name=>!prior.value.usernames.includes(name)).length,collectedAt:source.collectedAt,runId:source.runId,updatedAt:now()};
+    } else if(body.following!==undefined||body.appendOnly!==undefined)throw new Error('A following receipt requires its roster.');
     // Preserve the former private config before the version-checked replacement.
     const historyKey='config-history:'+prior.version;
     if(!await meta(db,historyKey))await setMeta(db,historyKey,prior.value,0);

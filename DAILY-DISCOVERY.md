@@ -128,7 +128,11 @@ owner-requested roster refresh, that same operation accepts `usernames` and a
 `following` receipt with `account: "queerdancephilly"`, `complete: true`, `count`,
 `collectedAt` and the exact `runId`. Confirm complete pagination and unique valid
 usernames locally before writing; never replace the roster with a capped or
-partial following list. The operation saves the prior private configuration,
+partial following list. If the source list is incomplete, confirmed additions
+may be saved with `appendOnly: true` and `following.complete: false`; this keeps
+every existing profile and records the incomplete refresh. Report the returned
+unique count, additions and retained unconfirmed profiles; do not infer unfollows
+from absent results. The operation saves the prior private configuration,
 checks the version, preserves unrelated settings/history and returns the new
 version and count. It cannot change the actor, budget, cutoff, credentials,
 decisions, import settings or schedules. Keep source rosters and refresh results

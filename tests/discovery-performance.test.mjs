@@ -119,6 +119,21 @@ test('collection maintenance cannot replace a roster with partial data or change
  const request=new Request('https://queerdancephilly.com/api/discovery',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'config.collection.update',version:1,postsPerProfile:5})});
  assert.equal((await discoveryRequest({request,env:{QDP_DISCOVERY:db,QDP_DISCOVERY_TASK_TOKEN:'secret'}},true)).status,403);
 });
+test('partial following evidence adds confirmed profiles without removing unreturned accounts or claiming completeness',async()=>{
+ const db=sqliteD1(),config={actor:'sones/instagram-posts-scraper-lowcost',usernames:['unreturned','seen'],settings:{postsPerProfile:5,maxDailyActorChargeUsd:.59},intakeHeaders:['keep']};
+ await setMeta(db,'config',config,0);
+ const following={account:'queerdancephilly',complete:false,count:2,observedCount:4,collectedAt:'2026-12-15T18:00:00Z',runId:'following-run'};
+ await assert.rejects(()=>op(db,'config.collection.update',{version:1,usernames:['seen','new'],following}),/partial evidence/);
+ const result=await op(db,'config.collection.update',{version:1,usernames:['seen','new'],following,appendOnly:true});
+ assert.equal(result.rosterCount,3);assert.equal(result.postsPerProfile,5);
+ const saved=(await meta(db,'config')).value;
+ assert.deepEqual(saved.usernames,['unreturned','seen','new']);assert.deepEqual(saved.intakeHeaders,['keep']);
+ assert.equal(saved.rosterRefresh.complete,false);assert.equal(saved.rosterRefresh.count,2);assert.equal(saved.rosterRefresh.observedCount,4);assert.equal(saved.rosterRefresh.addedCount,1);
+ assert.deepEqual((await meta(db,'config-history:1')).value,config);
+ await assert.rejects(()=>op(db,'config.collection.update',{version:1,usernames:['seen','new'],following,appendOnly:true}),/changed/);
+ const tooMany=Array.from({length:1001},(_,i)=>'account'+i);
+ await assert.rejects(()=>op(db,'config.collection.update',{version:2,usernames:tooMany,following:{...following,count:1001},appendOnly:true}),/limit/);
+});
 test('verified frame uploads are chunked, hashed, MIME checked, resumable and receipt-idempotent',async()=>{
  const db=sqliteD1(),bytes=Buffer.concat([Buffer.from([255,216,255]),Buffer.from('fixture frame bytes')]),sha=createHash('sha256').update(bytes).digest('hex'),id='a'.repeat(64),source={postUrl:'https://www.instagram.com/reel/FRAME/',seconds:1.25,verified:true};
  const parts=[bytes.subarray(0,9),bytes.subarray(9)];let calls=0;
