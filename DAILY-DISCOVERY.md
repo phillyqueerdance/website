@@ -83,9 +83,11 @@ specific ambiguity or confirm public presentation. Incomplete matching is never
 proof of absence. Never automatically Pull, import, create Calendar entries, or
 publish during discovery review.
 
-Keep the approved roster (currently 425 accounts); never refresh follows/followers.
-Use only sones/instagram-posts-scraper-lowcost, solely for QDP event collection.
-Check current schema/pricing before starting. postsPerProfile=3, 1024 MB, timeout
+Keep the approved roster returned by D1; never refresh follows/followers during
+the recurring review. An explicit owner request may refresh @queerdancephilly's
+following list once using the collection-maintenance procedure below.
+For event-post collection, use only sones/instagram-posts-scraper-lowcost, solely for QDP.
+Check current schema/pricing before starting. postsPerProfile=5, 1024 MB, timeout
 1800 seconds; cutoff is the last successful collection minus six hours.
 
 Before every start or retry, atomically call budget.reserve with a unique ID and
@@ -103,6 +105,34 @@ posters. The exception is the persistent flyer-recovery queue described below:
 active upcoming or undated Discovery Review editions without a saved flyer may
 revisit their associated Instagram post, including posts screened before this
 queue existed. Do not mass-backfill unrelated historical failures or past events.
+
+### Owner-directed collection maintenance
+
+The owner approved five posts per profile on December 15, 2026. This changes
+future collection plans; retain the original plan and results when resuming an
+already collected run. Keep the six-hour overlap and $0.59 Philadelphia-day cap.
+
+Only an explicit owner request authorizes a one-time roster refresh. For that
+request, `publicsignallabs/instagram-following` may collect the accounts followed
+by `queerdancephilly`, after checking its current schema and pricing. Do not
+collect followers, other accounts' relationships, or refresh follows as part of
+the recurring review. Reserve its budget with `budget.reserve` and save the
+exact run/dataset IDs with `run.save` before continuing. Its charge shares the
+same $0.59/day limit; retain unknown reservations and report an exhausted budget
+instead of starting an unreserved run. No additional schedule is authorized.
+
+Use `pipeline.bootstrap` to read the private current roster and `configVersion`.
+For the approved depth change, send `config.collection.update` with `version`
+and `postsPerProfile: 5` through the restricted inbox client. For a completed
+owner-requested roster refresh, that same operation accepts `usernames` and a
+`following` receipt with `account: "queerdancephilly"`, `complete: true`, `count`,
+`collectedAt` and the exact `runId`. Confirm complete pagination and unique valid
+usernames locally before writing; never replace the roster with a capped or
+partial following list. The operation saves the prior private configuration,
+checks the version, preserves unrelated settings/history and returns the new
+version and count. It cannot change the actor, budget, cutoff, credentials,
+decisions, import settings or schedules. Keep source rosters and refresh results
+private. Do not rerun event collection merely because maintenance changed a plan.
 
 ### Flyer-first visual review (high priority)
 

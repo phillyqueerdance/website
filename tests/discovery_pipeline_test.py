@@ -20,6 +20,7 @@ class FakeEndpoint:
     def __init__(self):
         self.work, self.calls, self.items, self.posts, self.venues, self.runs = {}, [], {}, {}, {}, {}
         self.recovery_jobs, self.recovery_receipts, self.match_items = [], [], []
+        self.config = {'actor': ACTOR, 'usernames': ['approved'], 'settings': {'postsPerProfile': 5}}
         self.checkpoint = {'version': 1, 'value': {'activeRun': None, 'last_completed_collection_at': '2026-11-22T12:00:00Z', 'deferredGaps': ['keep']}}
         self.fail_stage_once, self.fail_root_once = False, False
     def __call__(self, action, body):
@@ -35,7 +36,7 @@ class FakeEndpoint:
             records[body['key']] = {'key': body['key'], 'value': copy.deepcopy(body['value']), 'version': old['version'] + 1}
             return {'version': old['version'] + 1}
         if action == 'pipeline.bootstrap':
-            return {'pipelineVersion': 1, 'config': {'actor': ACTOR, 'usernames': ['approved']},
+            return {'pipelineVersion': 1, 'config': copy.deepcopy(self.config),
                 'checkpoint': copy.deepcopy(self.checkpoint), 'budget': list(self.runs.values())}
         if action == 'checkpoint.patch':
             if body['version'] != self.checkpoint['version']: raise RuntimeError('This checkpoint changed.')
@@ -203,6 +204,26 @@ class DiscoveryPipelineTest(unittest.TestCase):
         self.assertEqual(sum(action == 'budget.reserve' for action, _ in endpoint.calls), 1)
         self.assertEqual(endpoint.runs['test']['actual_usd'], None)
         self.assertEqual(endpoint.runs['test']['reserved_usd'], .59)
+    def test_new_collection_uses_five_posts_and_preserves_incremental_cutoff(self):
+        endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load()
+        self.assertFalse(pipeline.begin()['startAuthorized'])
+        plan = json.loads((self.directory / 'collection-plan.json').read_text())
+        self.assertEqual(plan['postsPerProfile'], 5)
+        self.assertEqual(plan['newerThan'], '2026-11-22T06:00:00+00:00')
+        self.assertEqual(plan['maxTotalChargeUsd'], .59)
+        self.assertFalse(any(action == 'budget.reserve' for action, _ in endpoint.calls))
+        endpoint.config['settings']['postsPerProfile'] = 3
+        with self.assertRaisesRegex(ValueError, 'five posts'):
+            pipeline.begin(reserve=True)
+        self.assertFalse(any(action == 'budget.reserve' for action, _ in endpoint.calls))
+    def test_completed_three_post_collection_is_resumed_without_recollection(self):
+        endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load()
+        old = {'actorRunId': 'already-collected', 'plan': {'postsPerProfile': 3}, 'status': 'SUCCEEDED'}
+        pipeline.state['collection'] = copy.deepcopy(old); pipeline.save()
+        resumed = Pipeline({}, self.directory / 'resumed', 'test', endpoint).load()
+        result = resumed.begin(reserve=True)
+        self.assertFalse(result['startAuthorized']); self.assertEqual(result['resume'], old)
+        self.assertFalse(any(action == 'budget.reserve' for action, _ in endpoint.calls))
     def test_estimated_charge_cannot_settle_reservation(self):
         endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load(); pipeline.begin(True)
         with self.assertRaisesRegex(ValueError, 'confirmed exact'):

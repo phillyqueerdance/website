@@ -77,9 +77,9 @@ test('a missing-lineup lead can become an event on a NEW post; past leads expire
   assert.equal(next.rows.length,1);
   const ended=await prepareReview(next.nextState,{},[],'2027-01-01'); assert.equal(ended.rows.length,0);
 });
-test('collection plan has three posts, six-hour overlap and a shared daily budget under 60 cents', () => {
+test('collection plan has five posts, six-hour overlap and a shared daily budget under 60 cents', () => {
   const plan=collectionPlan(state(),new Date('2026-11-21T13:00:00Z'),0.20);
-  assert.equal(plan.postsPerProfile,3); assert.equal(plan.newerThan,'2026-11-20T07:00:00.000Z');
+  assert.equal(plan.postsPerProfile,5); assert.equal(plan.newerThan,'2026-11-20T07:00:00.000Z');
   assert.equal(plan.maxTotalChargeUsd,0.39); assert.throws(()=>collectionPlan(state(),new Date(),0.59),/exhausted/);
 });
 

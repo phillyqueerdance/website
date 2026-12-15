@@ -11,7 +11,7 @@ collect(state);
 function redact(value,key=''){if(/token|secret|password|credential/i.test(key))return '[retired credential retained only in the private legacy backup]';if(Array.isArray(value))return value.map(v=>redact(v));if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,redact(v,k)]));if(typeof value==='string'){for(const secret of secrets)value=value.split(secret).join('[retired credential]');}return value;}
 const insertMeta=sql.prepare('INSERT INTO discovery_meta(key,value,updated_at) VALUES(?,?,?)');
 insertMeta.run('config',JSON.stringify({actor:state.actor,usernames:state.usernames,intakeHeaders:state.intake_headers,
-  settings:{postsPerProfile:3,overlapHours:6,maxDailyActorChargeUsd:.59,timezone:'America/New_York'},
+  settings:{postsPerProfile:5,overlapHours:6,maxDailyActorChargeUsd:.59,timezone:'America/New_York'},
   migratedFrom:{libraryFileId:'libfile_9e81ca4b42488191a688ff0435ff6079',version:60,at:stamp}}),stamp);
 insertMeta.run('checkpoint',JSON.stringify({last_completed_collection_at:state.last_completed_collection_at,last_completed_review_at:state.last_completed_review_at,
   last_review_status:state.last_review_status,coverage:state.daily_discovery?.lastCoverage||{},activeRun:null,

@@ -89,6 +89,36 @@ test('checkpoint patches retain profile gaps and reject stale writers; journal w
  await op(db,'work.save',{runId:'run',key:'state:0',version:0,value:{state:{},manifest:{inputs:{parts:['inputs:1']}}}});
  assert.equal((await op(db,'work.read',{runId:'run'})).records.find(r=>r.key==='inputs:1').value,'source bytes');
 });
+test('owner-directed depth and complete roster updates preserve private configuration and reject stale versions',async()=>{
+ const db=sqliteD1(),config={actor:'sones/instagram-posts-scraper-lowcost',usernames:['old'],intakeHeaders:['keep'],
+   settings:{postsPerProfile:3,overlapHours:6,maxDailyActorChargeUsd:.59,timezone:'America/New_York'},migratedFrom:{version:60}};
+ await setMeta(db,'config',config,0);await setMeta(db,'checkpoint',{activeRun:'keep',profileResults:{old:'retained'}},0);
+ assert.equal((await op(db,'pipeline.bootstrap')).configVersion,1);
+ const depth=await op(db,'config.collection.update',{version:1,postsPerProfile:5});assert.equal(depth.version,2);
+ assert.deepEqual((await meta(db,'config')).value,{...config,settings:{...config.settings,postsPerProfile:5}});
+ assert.deepEqual((await meta(db,'config-history:1')).value,config);
+ await assert.rejects(()=>op(db,'config.collection.update',{version:1,postsPerProfile:5}),/changed/);
+ const following={account:'queerdancephilly',complete:true,count:2,collectedAt:'2026-12-15T18:00:00Z',runId:'following-run'};
+ const result=await op(db,'config.collection.update',{version:2,usernames:['old','new'],following});
+ assert.equal(result.rosterCount,2);assert.equal(result.postsPerProfile,5);
+ assert.deepEqual((await meta(db,'config')).value.intakeHeaders,['keep']);
+ assert.deepEqual((await meta(db,'config-history:2')).value.usernames,['old']);
+ assert.deepEqual((await meta(db,'checkpoint')).value,{activeRun:'keep',profileResults:{old:'retained'}});
+});
+test('collection maintenance cannot replace a roster with partial data or change actors, budgets or other settings',async()=>{
+ const db=sqliteD1(),config={actor:'sones/instagram-posts-scraper-lowcost',usernames:['keep'],settings:{postsPerProfile:5,maxDailyActorChargeUsd:.59}};
+ await setMeta(db,'config',config,0);
+ const following={account:'queerdancephilly',complete:true,count:1,collectedAt:'2026-12-15T18:00:00Z',runId:'following-run'};
+ for(const patch of [{actor:'another/actor'},{settings:{maxDailyActorChargeUsd:2}},{postsPerProfile:3},
+   {usernames:[]},{usernames:['same','same'],following:{...following,count:2}},
+   {usernames:['new'],following:{...following,complete:false}},{usernames:['new'],following:{...following,count:2}},
+   {usernames:['new'],following:{...following,account:'another'}}]){
+   await assert.rejects(()=>op(db,'config.collection.update',{version:1,...patch}));
+ }
+ assert.deepEqual((await meta(db,'config')).value,config);
+ const request=new Request('https://queerdancephilly.com/api/discovery',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'config.collection.update',version:1,postsPerProfile:5})});
+ assert.equal((await discoveryRequest({request,env:{QDP_DISCOVERY:db,QDP_DISCOVERY_TASK_TOKEN:'secret'}},true)).status,403);
+});
 test('verified frame uploads are chunked, hashed, MIME checked, resumable and receipt-idempotent',async()=>{
  const db=sqliteD1(),bytes=Buffer.concat([Buffer.from([255,216,255]),Buffer.from('fixture frame bytes')]),sha=createHash('sha256').update(bytes).digest('hex'),id='a'.repeat(64),source={postUrl:'https://www.instagram.com/reel/FRAME/',seconds:1.25,verified:true};
  const parts=[bytes.subarray(0,9),bytes.subarray(9)];let calls=0;

@@ -185,7 +185,10 @@ class Pipeline:
             cutoff = datetime.fromisoformat(cutoff.replace('Z', '+00:00')) - timedelta(hours=6)
             spent = sum(row['actual_usd'] if row['actual_usd'] is not None else row['reserved_usd'] for row in boot['budget'])
             remaining = math.floor((.59 - spent + 1e-8) * 100) / 100
-            plan = {'actor': ACTOR, 'usernames': boot['config']['usernames'], 'postsPerProfile': 3,
+            depth = boot['config'].get('settings', {}).get('postsPerProfile', 5)
+            if depth != 5:
+                raise ValueError('Update the approved collection configuration to five posts before starting a new run.')
+            plan = {'actor': ACTOR, 'usernames': boot['config']['usernames'], 'postsPerProfile': depth,
                     'newerThan': cutoff.isoformat(), 'memoryMb': 1024, 'timeoutSeconds': 1800,
                     'maxTotalChargeUsd': remaining, 'schemaAndPricingMustBeChecked': True}
             write_json(self.directory / 'collection-plan.json', plan)

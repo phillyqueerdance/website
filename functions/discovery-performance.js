@@ -4,7 +4,7 @@ import {meta, setMeta, now, record} from './discovery-store.js';
 import {digest, normalized, sourceReference} from '../shared/discovery-identity.js';
 import {readSnapshot, snapshotIndexPages} from './discovery-snapshot.js';
 
-export const PERFORMANCE_ACTIONS = new Set(['pipeline.bootstrap','posts.lookup','posts.delta','snapshot.sync','match',
+export const PERFORMANCE_ACTIONS = new Set(['pipeline.bootstrap','config.collection.update','posts.lookup','posts.delta','snapshot.sync','match',
   'work.read','work.save','checkpoint.patch','venues.read','venues.save','flyers.frame.part','flyers.frame.commit','flyers.image.part','flyers.image.commit','flyer-retries.claim','flyer-retries.complete']);
 const validRun = id => typeof id === 'string' && /^[-a-zA-Z0-9_:]{1,128}$/.test(id);
 const validHash = value => /^[a-f0-9]{64}$/.test(value || '');
@@ -188,8 +188,33 @@ export async function performanceAction(db, action, body, apps) {
     const [config,checkpoint]=await Promise.all([meta(db,'config'),meta(db,'checkpoint')]);
     const budget=await db.prepare('SELECT id,day,status,reserved_usd,actual_usd FROM discovery_runs WHERE day=?').bind(body.day||new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())).all();
     const value=checkpoint?.value||{};
-    return {pipelineVersion:1,config:config?.value||{},checkpoint:{version:checkpoint?.version||0,value:Object.fromEntries(Object.entries(value).filter(([k])=>!['coverage','profileResults','deferredGaps'].includes(k)))},budget:budget.results,
+    return {pipelineVersion:1,config:config?.value||{},configVersion:config?.version||0,checkpoint:{version:checkpoint?.version||0,value:Object.fromEntries(Object.entries(value).filter(([k])=>!['coverage','profileResults','deferredGaps'].includes(k)))},budget:budget.results,
       capabilities:{frameUpload:(await meta(db,'snapshot-head'))?.value?.capabilities?.frameUpload||0,snapshotDelta:1},snapshot:(await meta(db,'snapshot-head'))?.value?.readAt||null};
+  }
+  if(action==='config.collection.update') {
+    // Explicit owner-directed collection maintenance only. No actor, budget,
+    // cutoff, credentials, decisions, snapshot or import settings are writable.
+    const allowed=['action','version','postsPerProfile','usernames','following'];
+    if(!body || Object.keys(body).some(key=>!allowed.includes(key)) || !Number.isInteger(body.version))throw new Error('Invalid collection configuration update.');
+    const prior=await meta(db,'config');
+    if(!prior || body.version!==prior.version)throw new Error('This collection configuration changed. Reload before applying an update.');
+    if(body.postsPerProfile!==undefined && body.postsPerProfile!==5)throw new Error('The approved collection depth is five posts.');
+    if(body.postsPerProfile===undefined && body.usernames===undefined)throw new Error('Choose a collection setting to update.');
+    const value={...prior.value};
+    if(body.postsPerProfile!==undefined)value.settings={...value.settings,postsPerProfile:5};
+    if(body.usernames!==undefined) {
+      const names=body.usernames;
+      if(!Array.isArray(names)||!names.length||names.length>5000||names.some(name=>typeof name!=='string'||!/^[a-z0-9._]{1,30}$/.test(name))||new Set(names).size!==names.length)throw new Error('Supply a complete, unique Instagram username roster.');
+      const source=body.following;
+      if(!source||source.account!=='queerdancephilly'||source.complete!==true||source.count!==names.length||!Number.isFinite(Date.parse(source.collectedAt))||typeof source.runId!=='string'||!validRun(source.runId))throw new Error('A complete QDP following-list receipt is required.');
+      value.usernames=[...names];
+      value.rosterRefresh={account:source.account,complete:true,count:source.count,collectedAt:source.collectedAt,runId:source.runId,updatedAt:now()};
+    } else if(body.following!==undefined)throw new Error('A following receipt requires its roster.');
+    // Preserve the former private config before the version-checked replacement.
+    const historyKey='config-history:'+prior.version;
+    if(!await meta(db,historyKey))await setMeta(db,historyKey,prior.value,0);
+    const saved=await setMeta(db,'config',value,body.version);
+    return {...saved,postsPerProfile:value.settings?.postsPerProfile,rosterCount:value.usernames.length};
   }
   if(action==='checkpoint.patch') {
     const prior=await meta(db,'checkpoint');

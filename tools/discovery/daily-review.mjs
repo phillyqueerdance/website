@@ -6,7 +6,7 @@ import { mergeDecisionRecords, savedDecisionFeedback, useSavedDecisionState } fr
 export { decisionRecords } from "./saved-decisions.mjs";
 
 export const SETTINGS = Object.freeze({
-  postsPerProfile: 3, overlapHours: 6, maxDailyActorChargeUsd: 0.59,
+  postsPerProfile: 5, overlapHours: 6, maxDailyActorChargeUsd: 0.59,
   inspectEdits: false, timezone: "America/New_York",
   venues: [
     { name: "Val's", urls: ["https://valslesbianbar.com/events", "https://valslesbianbar.com/calendar.html"] }
@@ -24,7 +24,7 @@ export function collectionPlan(state, now = new Date(), spentToday = 0) {
   if (remaining <= 0) throw new Error("Today's actor budget is exhausted. Reuse saved results.");
   return {
     actor: state.actor, usernames: state.usernames,
-    postsPerProfile: 3, newerThan: new Date(+prior - 6 * 3600000).toISOString(),
+    postsPerProfile: SETTINGS.postsPerProfile, newerThan: new Date(+prior - 6 * 3600000).toISOString(),
     memoryMb: 1024, timeoutSeconds: 1800, maxTotalChargeUsd: remaining,
     planCreatedAt: now.toISOString()
   };
