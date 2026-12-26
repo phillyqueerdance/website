@@ -194,7 +194,8 @@ test('modern journal status excludes media and per-item history; paging is revis
  const small=await op(db,'work.read',{runId,format:2,statusOnly:true,sections:['metrics']});
  assert.deepEqual(small.records.map(x=>x.key).sort(),['metrics:1000','state:0']);const summary=small.records.find(r=>r.key==='state:0').value;
  assert.equal(summary.state.deliveredCount,2);assert.equal(summary.state.progress,undefined);assert.equal(summary.manifest.media,undefined);
- assert.equal(await meta(db,prefix+'inputs:0'),null);assert.ok(await meta(db,prefix+'inputs:1'));assert.ok(await meta(db,prefix+'media:1'));
+ await op(db,'storage.sweep');
+ assert.ok(await meta(db,prefix+'inputs:0'));assert.ok(await meta(db,prefix+'inputs:1'));assert.ok(await meta(db,prefix+'media:1'));
  assert.equal((await write('media:1','different')).occupied,true);
  const first=await op(db,'work.read',{runId,format:2,sections:['media']});assert.equal(first.nextOffset,8);
  const last=await op(db,'work.read',{runId,format:2,sections:['media'],offset:first.nextOffset,rootVersion:first.rootVersion});assert.equal(last.records.length,2);

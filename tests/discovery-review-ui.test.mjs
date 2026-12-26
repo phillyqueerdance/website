@@ -40,7 +40,7 @@ function setup(records=[candidate()],options={}) {
       if(state.failItems)return reply({error:'The inbox could not be reached.'},400);
       return reply({ok:'yes',items:pending().slice(body.offset||0,(body.offset||0)+(body.limit||25)),total:pending().length});
     }
-    if(body.action==='bootstrap')return reply({ok:'yes',counts:{selected:pending().filter(item=>item.decision==='INCLUDE').length},runs:[],checkpoint:{value:{coverage:{captions:12,slides:24}}}});
+    if(body.action==='bootstrap')return reply({ok:'yes',counts:{selected:pending().filter(item=>item.decision==='INCLUDE').length},runs:[],profileCheck:state.checks,storage:state.storage,checkpoint:{value:{coverage:{captions:12,slides:24}}}});
     if(body.action==='listings'){
       if(state.listingsGate)await state.listingsGate.promise;
       if(state.failListings)return reply({error:'Google is temporarily unavailable.'},400);
@@ -184,4 +184,19 @@ test('automatic listing reads filter requested events without writing or reconci
   vm.runInContext(source,context);
   const result=await context.discoveryRequest({env:{},request:new Request('https://queerdancephilly.com/admin/discovery',{method:'POST',headers:{Origin:'https://queerdancephilly.com','Content-Type':'application/json'},body:JSON.stringify({action:'listings',eventIds:['test-121999']})})});
   const body=await result.json();assert.equal(result.status,200);assert.deepEqual(body.events.map(event=>event.eventId),['TEST-121999']);assert.equal(calls.length,1);assert.equal(calls[0].action,'admin.discovery.snapshot');
+});
+
+test('manual checks link directly to Instagram in a new tab, update on refresh and show warning states',async()=>{
+  const h=setup([],{checks:{day:'2026-12-22',status:'SUCCEEDED',reported:true,inaccessible:['one','../bad','two.2'],
+    possibleGaps:['dj_3'],privateOrEmpty:['maybe']},storage:{level:'critical',percent:87}});
+  await h.settle();
+  const box=h.elements.get('account-checks'),links=()=>h.walk(box).filter(e=>e.tagName==='A');
+  assert.deepEqual(links().map(e=>e.href),['one','two.2','dj_3','maybe'].map(n=>'https://www.instagram.com/'+n+'/'));
+  assert.ok(links().every(e=>e.target==='_blank'&&e.rel==='noopener noreferrer'));
+  assert.ok(h.walk(box).some(e=>e.tagName==='DETAILS'&&e.textContent.includes('@maybe')));
+  assert.ok(h.elements.get('storage-alert').textContent.includes('87%'));
+  h.state.checks={reported:false,day:'2026-12-23'};h.state.storage={level:'ok'};
+  await h.elements.get('refresh').emit('click');await h.settle();
+  assert.equal(links().length,0);assert.match(box.textContent,/unavailable/);
+  assert.equal(h.elements.get('storage-alert').hidden,true);
 });

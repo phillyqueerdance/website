@@ -1,7 +1,7 @@
 import {REVIEW_FIELDS} from './apify-workbook.js?v=20261120-daily-1';
 import {downloadReview} from './discovery-export.js?v=20261123-1';
 
-const el = Object.fromEntries(['items','status','count','view','query','refresh','previous','next','page','add','selection','run-status','coverage','export','toast'].map(id => [id, document.getElementById(id)]));
+const el = Object.fromEntries(['items','status','count','view','query','refresh','previous','next','page','add','selection','run-status','coverage','export','toast','account-checks','check-date','storage-alert'].map(id => [id, document.getElementById(id)]));
 const dirty = new Map(), saving = new Map(), cards = new Map();
 let rows = [], offset = 0, total = 0, busy = 0, selected = 0, viewGeneration = 0;
 let listingsJob = null, toastTimer, searchTimer, coverageRaw = '{}';
@@ -441,9 +441,42 @@ function renderCoverage(coverage) {
   for (const [label, value] of entries.slice(0, 50)) list.append(node('dt', label), node('dd', value));
   el.coverage.append(list);
 }
+function renderChecks(check, storage) {
+  const alert=el['storage-alert'], box=el['account-checks'];
+  alert.hidden=!['failed','warning','critical','unknown'].includes(storage?.level);
+  if(!alert.hidden)alert.textContent=storage.level==='failed'?'Storage cleanup failed. Check the review before the next scrape.':
+    storage.level==='unknown'?'Discovery storage usage could not be measured.':
+    (storage.level==='critical'?'Critical: ':'Warning: ')+storage.percent+'% of discovery storage allocated at the last check.';
+  el['check-date'].textContent=check ? 'Latest scrape · '+dateLabel(check.day) : '';
+  box.replaceChildren();
+  if(!check?.reported){
+    box.append(node('p','Account results are unavailable for this scrape.'));
+    return;
+  }
+  const group=(label,handles,count,collapse=false)=>{
+    const names=[...new Set(handles.filter(name=>/^(?!.*\.\.)[a-z0-9_](?:[a-z0-9_.]{0,28}[a-z0-9_])?$/i.test(name)))];
+    const total=Math.max(count||0,names.length);
+    if(!total&&collapse)return;
+    const part=node(collapse?'details':'div','','discovery-check-group');
+    part.append(node(collapse?'summary':'h4',label+' · '+total));
+    if(collapse)part.append(node('p','Instagram returned no posts. The scraper cannot distinguish private accounts from empty results.'));
+    if(names.length){
+      const list=node('div','','discovery-handles');
+      for(const name of names)list.append(link('@'+name,'https://www.instagram.com/'+name+'/', 'discovery-handle'));
+      part.append(list);
+    }
+    if(total>names.length)part.append(node('p','Usernames unavailable for '+(total-names.length)+' account(s).'));
+    box.append(part);
+  };
+  if(check.capped||check.status!=='SUCCEEDED')box.append(node('p','Collection was incomplete. Some accounts may be missing.'));
+  group('Couldn’t access',check.inaccessible,check.unavailableCount);
+  group('May have more than five posts',check.possibleGaps);
+  group('Private or empty',check.privateOrEmpty,check.privateOrEmptyCount,true);
+}
 async function refreshSummary() {
   const data = await request('bootstrap');
   summaryRevision=data.runRevision||'';
+  renderChecks(data.profileCheck,data.storage);
   selected = data.counts.selected || 0;
   const run = data.runs[0];
   el['run-status'].textContent = run ? 'Latest review · ' + dateLabel(run.day) + ' · ' + run.status.replace(/[_-]/g, ' ') : 'Your saved backlog is ready.';

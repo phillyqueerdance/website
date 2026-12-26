@@ -20,6 +20,7 @@ import time
 from zoneinfo import ZoneInfo
 from preprocess import normalize_dataset, partition, compare_schedule, fingerprint, source_code
 from media import prepare_media
+from profile_checks import profile_checks
 from flyer_recovery import recover_posts
 
 ROOT = Path(__file__).resolve().parent
@@ -159,15 +160,33 @@ class Pipeline:
     def run_summary(self, status, charge=None):
         previous = self.api('run.read', {'id': self.run_id}).get('run') or {}
         body = {'id': self.run_id, 'status': status,
-                'data': {**previous.get('data', {}), 'pipeline': {'phase': self.state['phase'], 'metrics': self.metrics,
+                'data': {**previous.get('data', {}), 'pipeline': {**previous.get('data', {}).get('pipeline', {}), 'phase': self.state['phase'], 'metrics': self.metrics,
                     'collection': self.state.get('collection'), 'coverage': self.state.get('coverage')}}}
         if charge is not None:
             body['actualUsd'] = charge
         self.api('run.save', body)
 
+    def maintenance(self):
+        totals = dict.fromkeys(('archived','parts','snapshots','fragments'),0)
+        while True:
+            status = self.api('storage.sweep')
+            for key in totals:
+                totals[key] += status[key]
+            if not status['more']:
+                break
+            if not any(status[key] for key in totals):
+                raise RuntimeError('Storage cleanup stalled. Do not start collection.')
+        self.metrics['storage'] = {**status, **totals}
+        if status['level'] != 'ok':
+            print(json.dumps({'storageAlert': self.metrics['storage']}), file=sys.stderr)
+        return self.metrics['storage']
+
     def begin(self, reserve=False):
         with self.stage('preflight'):
             boot = self.boot()
+            self.maintenance()
+            if self.state.get('archivedAt'):
+                raise RuntimeError('Delivered journal already archived. Do not recollect.')
             sync = self.api('snapshot.sync')
             if sync.get('inboxVersion') != 1:
                 raise RuntimeError('Snapshot validation failed. Do not start paid collection.')
@@ -175,7 +194,9 @@ class Pipeline:
             if boot['config'].get('actor') != ACTOR:
                 raise ValueError('The approved QDP actor configuration changed; no collection is authorized by this plan.')
             if self.state.get('collection'):
-                return {'resume': self.state['collection'], 'startAuthorized': False}
+                return {'resume': {k:v for k,v in self.state['collection'].items()
+                                   if k in ('reservationId','actorRunId','datasetId','storeId','launchState','status')},
+                        'startAuthorized': False}
             active = boot['checkpoint']['value'].get('activeRun')
             if active and active != self.run_id:
                 return {'resumeRunId': active, 'startAuthorized': False}
@@ -218,7 +239,13 @@ class Pipeline:
                 'storeId': stores.get('keyValueStores', {}).get('default', {}).get('id'), 'status': result.get('status'),
                 'startedAt': result.get('startedAt'), 'finishedAt': result.get('finishedAt'),
                 'expectedItems': stores.get('datasets', {}).get('default', {}).get('itemCount'),
-                'statusMessage': result.get('statusMessage'), 'stats': result.get('stats'), 'profileCoverage': result.get('collectionSummary')})
+                'statusMessage': result.get('statusMessage'), 'stats': result.get('stats'), 'profileCoverage': result.get('collectionSummary') or collection.get('profileCoverage')})
+            summary = result.get('runSummary')
+            if summary is not None and isinstance(summary.get('results'),list):
+                records = [{k:row[k] for k in ('profile','result','posts') if k in row} for row in summary['results']]
+                collection['profileCoverage'] = profile_checks(collection['plan'], records, prior=collection.get('profileCoverage'))
+                collection['profileCoverage']['capped'] = bool(summary.get('stoppedAtSpendingLimit'))
+                collection['profileResults'] = records
             charge = result.get('charge')
             actual = None
             if charge:
@@ -242,6 +269,12 @@ class Pipeline:
             raw = dataset.get('items') if isinstance(dataset, dict) else dataset
             if collection.get('expectedItems') is not None and len(raw) != collection['expectedItems']:
                 raise ValueError('Dataset pagination is incomplete; retain collection and fetch only missing pages.')
+            records = collection.pop('profileResults', None)
+            if records is None:
+                records = self.data['inputs'].get('collectionProfileResults', {}).get('results')
+            if records is not None:
+                collection['profileCoverage'] = profile_checks(collection['plan'], records, raw, collection.get('profileCoverage'))
+                self.data['inputs']['collectionProfileResults'] = {'runId':collection['actorRunId'], 'results':records}
             posts, counts = normalize_dataset(dataset)
             ids = sorted({identity for post in posts for identity in post['ids']})
             screened = []
@@ -337,9 +370,30 @@ class Pipeline:
                     'venueReviews': 'List source, id, hash for each reviewed new/changed venue entry; do not acknowledge unavailable pages.'}}
         write_json(self.directory / 'ai-review-inputs.json', payload)
 
-    def restore_media(self):
+    def restore_media(self, review=None):
         media = self.data.get('media', {})
         if not any(not Path(v['path']).exists() for v in media.get('visuals', [])):
+            return
+        # Already reviewed originals can be restored by digest from a verified
+        # recovery bundle. Never replace the journal's media or review ledger.
+        cache = self.directory / 'verified-originals'
+        if cache.is_dir() and review and self.data.get('review', {}).get('postReviews'):
+            committed = self.data['review']['postReviews']
+            def proof(rows):
+                keys = ('key','captionReviewed','reviewedSheets','fullResolutionVisuals','acknowledgedUnavailable')
+                return [{k:row.get(k) for k in keys} for row in rows]
+            if proof(committed) != proof(review.get('postReviews', [])):
+                raise ValueError('Recovery visual receipts differ from the live review.')
+            validate_visual_review(self.data['inputs']['posts'], media, review)
+            needed = {s['visualId'] for s in review.get('flyers', [])}
+            for v in media['visuals']:
+                if v['visualId'] not in needed: continue
+                digest = v['sha256']
+                if len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):
+                    raise ValueError('Invalid original digest.')
+                path = cache / digest
+                if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=digest:
+                    raise ValueError('Missing or changed verified flyer original. Keep the review pending.')
             return
         old_ids = {v['visualId'] for v in media['visuals']}
         restored = prepare_media(self.data['inputs']['posts'], self.directory / 'media', self.metrics)
@@ -407,7 +461,8 @@ class Pipeline:
                 raise ValueError('Preserve only a verified actual flyer inspected at full resolution.')
             for item in self.selected_items(selection, payload):
                 identity = item.get('discovery', {}).get('id') or item['_preservationId']
-                original = Path(visual['path']).read_bytes()
+                cache = self.directory / 'verified-originals' / visual['sha256']
+                original = (cache if cache.parent==self.directory/'verified-originals' and cache.is_file() else Path(visual['path'])).read_bytes()
                 if hashlib.sha256(original).hexdigest() != visual['sha256']:
                     raise ValueError('The selected original media changed; inspect it again before saving.')
                 receipt_key = identity + ':' + visual['sha256']; saved = progress.get(receipt_key)
@@ -467,9 +522,11 @@ class Pipeline:
         self.metrics['flyerRecoveryResolved'] = sum(result.get('status') == 'saved' for result in done.values())
 
     def finish(self, review=None):
+        if self.state.get('archivedAt'):
+            return self.report()
         review = review if review is not None else self.data.get('review')
         if review is None: raise ValueError('A completed AI review is required.')
-        self.restore_media()
+        self.restore_media(review)
         venues = active_venues(self.data['venues'])
         self.data['review'] = review; self.save()
         if self.state.get('reviewInputsReadyAt'):
@@ -645,7 +702,10 @@ def main():
     pipeline = Pipeline(connection, args.directory, args.run_id).load(sections, status_only=args.phase=='status')
     value = json.loads(Path(args.input).read_text()) if args.input else None
     try:
-        if args.phase == 'begin': result = pipeline.begin(args.reserve); pipeline.save()
+        if args.phase == 'begin':
+            result = pipeline.begin(args.reserve)
+            result['storage'] = pipeline.metrics['storage']
+            if not result.get('resumeRunId'): pipeline.save()
         elif args.phase == 'attach': pipeline.attach(value); result = {'phase': pipeline.state['phase']}
         elif args.phase == 'prepare': result = pipeline.prepare(value)
         elif args.phase == 'evidence': result = pipeline.evidence(value['sources'])
@@ -654,11 +714,14 @@ def main():
         else: result = pipeline.report()
         print(json.dumps(result, ensure_ascii=False))
     except Exception as error:
+        # Never allow a failed cleanup or an exhausted D1 to look like a successful review.
         pipeline.state['lastError'] = {'phase': args.phase, 'error': str(error), 'at': NOW()}
         try:
-            if args.phase != 'status': pipeline.save()
-        except Exception: pass
-        print(json.dumps({'error': str(error), 'runId': args.run_id, 'resumable': True}), file=sys.stderr)
+            if args.phase not in ('status','begin') and not pipeline.state.get('archivedAt'): pipeline.save()
+        except Exception as failed_save:
+            print(json.dumps({'checkpointError':str(failed_save),'runId':args.run_id}),file=sys.stderr)
+        print(json.dumps({'error': str(error), 'runId': args.run_id, 'phase':args.phase,
+                          'deliveryConfirmed':False,'stopCollection':True}), file=sys.stderr)
         raise SystemExit(1)
 
 

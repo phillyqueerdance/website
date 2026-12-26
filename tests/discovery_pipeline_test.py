@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/discovery'))
+from profile_checks import profile_checks
 from preprocess import normalize_dataset, partition, compare_schedule
 from media import prepare_media, frames, describe_image, contact_sheets, safe_url
 from pipeline import Pipeline, validate_visual_review, search_plan, ACTOR
@@ -45,6 +46,8 @@ class FakeEndpoint:
         if action == 'flyer-retries.claim': return {'jobs': copy.deepcopy(self.recovery_jobs), 'deferred': 0}
         if action == 'flyer-retries.complete':
             self.recovery_receipts.append(copy.deepcopy(body)); return {'saved': True, 'status': 'saved' if body['saved'] else 'waiting'}
+        if action == 'storage.sweep':
+            return {'archived':0,'parts':0,'snapshots':0,'fragments':0,'more':False,'level':'ok'}
         if action == 'snapshot.sync': return {'inboxVersion': 1, 'readAt': 'now', 'changedRecords': 0}
         if action == 'budget.reserve':
             if body['id'] in self.runs: return {'created': False, 'reservation': self.runs[body['id']]}
@@ -216,13 +219,53 @@ class DiscoveryPipelineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'five posts'):
             pipeline.begin(reserve=True)
         self.assertFalse(any(action == 'budget.reserve' for action, _ in endpoint.calls))
+    def test_recovery_reuses_only_matching_inspections_and_original_digest(self):
+        pipeline=Pipeline({},self.directory,'test',FakeEndpoint())
+        digest=hashlib.sha256(b'original').hexdigest()
+        cache=pipeline.directory/'verified-originals';cache.mkdir()
+        review={'flyers':[{'visualId':'one'}],'postReviews':[{'key':'p','captionReviewed':True,
+                'flyerOutcome':'preservation_failed','fullResolutionVisuals':['one']}]}
+        pipeline.data={'review':review,'inputs':{'posts':[{'key':'p'}]},
+            'media':{'visuals':[{'path':str(cache/'missing'),'visualId':'one','kind':'image','sha256':digest}],
+                     'contactSheets':[],'assets':[]}}
+        (cache/digest).write_bytes(b'original')
+        pipeline.restore_media(review)
+        changed=copy.deepcopy(review);changed['postReviews'][0]['fullResolutionVisuals']=[]
+        with self.assertRaisesRegex(ValueError,'visual receipts'):
+            pipeline.restore_media(changed)
+        (cache/digest).write_bytes(b'unreviewed')
+        with self.assertRaisesRegex(ValueError,'changed verified'):
+            pipeline.restore_media(review)
+    def test_summary_distinguishes_failed_empty_missing_and_possible_five_post_gaps(self):
+        plan = {'usernames':['Missing','Empty','NotFound','Stalled','Busy','Overlap','NoDates','Other'],
+                'newerThan':'2026-12-20T12:00:00Z','postsPerProfile':5}
+        rows = [{'profile':user,'result':'scraped','posts':5} for user in ['busy','overlap','nodates']]
+        rows += [{'profile':name,'result':outcome} for name,outcome in
+                 [('empty','private_or_empty'),('notfound','not_found'),('stalled','stalled'),('other','error')]]
+        data = [{'scraped_username':name,'pk':i+1,'taken_at':f'2026-12-20T{start+i}:00:00Z'}
+                for name,start in [('busy',19),('overlap',17)] for i in range(5)]
+        result = profile_checks(plan,rows,data)
+        self.assertEqual(result['notScrapedProfiles'],['missing'])
+        self.assertEqual(result['privateOrEmptyProfiles'],['empty'])
+        self.assertEqual(result['notFoundProfiles'],['notfound'])
+        self.assertEqual(result['stalledProfiles'],['stalled'])
+        self.assertEqual(result['failedProfiles'],['other'])
+        self.assertEqual(result['possibleFivePostDepthGaps'],['busy','nodates'])
+    def test_storage_precedes_snapshot_and_blocks_reservation_on_failure(self):
+        endpoint=FakeEndpoint()
+        def call(action, body):
+            if action=='storage.sweep': raise RuntimeError('cleanup failed')
+            return endpoint(action,body)
+        with self.assertRaisesRegex(RuntimeError,'cleanup failed'):
+            Pipeline({},self.directory,'test',call).load().begin(True)
+        self.assertFalse(any(action in ('snapshot.sync','budget.reserve') for action,_ in endpoint.calls))
     def test_completed_three_post_collection_is_resumed_without_recollection(self):
         endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load()
         old = {'actorRunId': 'already-collected', 'plan': {'postsPerProfile': 3}, 'status': 'SUCCEEDED'}
         pipeline.state['collection'] = copy.deepcopy(old); pipeline.save()
         resumed = Pipeline({}, self.directory / 'resumed', 'test', endpoint).load()
         result = resumed.begin(reserve=True)
-        self.assertFalse(result['startAuthorized']); self.assertEqual(result['resume'], old)
+        self.assertFalse(result['startAuthorized']); self.assertEqual(result['resume']['actorRunId'], old['actorRunId']); self.assertNotIn('plan',result['resume'])
         self.assertFalse(any(action == 'budget.reserve' for action, _ in endpoint.calls))
     def test_estimated_charge_cannot_settle_reservation(self):
         endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load(); pipeline.begin(True)

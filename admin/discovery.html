@@ -7,8 +7,8 @@
   <link rel="icon" href="/favicon.png"><link rel="stylesheet" href="/poster-theme.css?v=20260926-01">
   <link rel="stylesheet" href="/admin/admin.css?v=20261112-artist-crops-1">
   <link rel="stylesheet" href="/admin/apify-import.css?v=20261120-daily-1">
-  <link rel="stylesheet" href="/admin/discovery.css?v=20261123-4">
-  <script type="module" src="/admin/discovery.js?v=20261203-01"></script>
+  <link rel="stylesheet" href="/admin/discovery.css?v=20261226-1">
+  <script type="module" src="/admin/discovery.js?v=20261226-1"></script>
 </head>
 <body class="apify-page discovery-page">
   <header class="admin-header discovery-header"><div class="admin-brand"><img class="brand-mark" src="/favicon.png" width="48" height="48" alt="">
@@ -22,6 +22,11 @@
       <div class="discovery-intro"><div><p class="eyebrow">The next move</p><h2>Your review inbox</h2>
         <p>Check the details, choose what belongs, and add it to QDP.</p></div>
         <div class="discovery-run"><p id="run-status" class="apify-muted">Checking the latest review…</p><details><summary>Review coverage</summary><div id="coverage"></div></details></div></div>
+      <p id="storage-alert" class="discovery-storage" role="alert" hidden></p>
+      <section class="discovery-checks" aria-labelledby="check-title">
+        <div class="discovery-check-heading"><h3 id="check-title">Check on Instagram</h3><span id="check-date"></span></div>
+        <div id="account-checks" aria-live="polite">Loading scrape results…</div>
+      </section>
       <div class="discovery-toolbar"><label>View <select id="view"><option value="all">All pending</option><option value="new">New</option>
         <option value="updated">Updated</option><option value="waiting">Waiting</option><option value="failed">Failed</option>
         <option value="excluded">Excluded</option><option value="imported">Imported</option></select></label>

@@ -1,3 +1,4 @@
+import {latestProfileCheck} from './discovery-profiles.js';
 import {performanceAction, PERFORMANCE_ACTIONS} from './discovery-performance.js';
 import { verifyAccess, requestAppsScriptAdmin } from './admin/api.js';
 import {database,record,meta,setMeta,stage,listItems,saveItem,reserveBudget,today,now,TASK_ACTIONS,discoveryOrderSQL,reviewCounts,reviewScopeSQL} from './discovery-store.js';
@@ -29,14 +30,14 @@ async function apps(env,body) {
     :data.error||'Google did not confirm this operation.');
   return data;
 }
-async function bootstrap(db) {
-  const [config,checkpoint,runs,counts]=await Promise.all([
+async function bootstrap(db,isTask) {
+  const [config,checkpoint,runs,counts,profileCheck,storage]=await Promise.all([
     meta(db,'config'),meta(db,'checkpoint'),db.prepare(`SELECT id,day,status,reserved_usd,actual_usd,
       json_object('coverage',json_extract(data,'$.coverage'),'counts',json_extract(data,'$.counts')) AS data,
       updated_at FROM discovery_runs ORDER BY updated_at DESC LIMIT 5`).all(),
-    reviewCounts(db)
+    reviewCounts(db),isTask?null:latestProfileCheck(db),isTask?null:meta(db,'discovery-storage')
   ]);
-  return {runRevision:runs.results[0]?[runs.results[0].id,runs.results[0].updated_at].join('|'):'',config:config?.value||{},checkpoint,runs:runs.results.map(r=>({...r,data:JSON.parse(r.data)})),counts};
+  return {profileCheck,storage:storage?.value,runRevision:runs.results[0]?[runs.results[0].id,runs.results[0].updated_at].join('|'):'',config:config?.value||{},checkpoint,runs:runs.results.map(r=>({...r,data:JSON.parse(r.data)})),counts};
 }
 async function importSelected(context,db,body) {
   const phase=body.phase||'complete';
@@ -147,7 +148,7 @@ export async function discoveryRequest(context,isTask=false) {
     if(isTask&&!TASK_ACTIONS.has(action)&&!PERFORMANCE_ACTIONS.has(action))return response({error:'This credential can handle review data only.'},403);
     const db=database(context.env);let result;
     if(PERFORMANCE_ACTIONS.has(action)) result=await performanceAction(db,action,body,payload=>apps(context.env,payload));
-    else if(action==='bootstrap') result=await bootstrap(db);
+    else if(action==='bootstrap') result=await bootstrap(db,isTask);
     else if(action==='items') {
       const extra=!isTask&&body.withCounts;
       const [page,counts,run]=await Promise.all([listItems(db,body),extra?reviewCounts(db):null,

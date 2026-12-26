@@ -1,10 +1,11 @@
+import {retireParts,sweepStorage} from './discovery-retention.js';
 import {flyerRecoveryAction} from './discovery-flyer-recovery.js';
 // Restricted discovery operations. All durable state uses the existing D1 binding.
 import {meta, setMeta, now, record} from './discovery-store.js';
 import {digest, normalized, sourceReference} from '../shared/discovery-identity.js';
 import {readSnapshot, snapshotIndexPages} from './discovery-snapshot.js';
 
-export const PERFORMANCE_ACTIONS = new Set(['pipeline.bootstrap','config.collection.update','posts.lookup','posts.delta','snapshot.sync','match',
+export const PERFORMANCE_ACTIONS = new Set(['storage.sweep','pipeline.bootstrap','config.collection.update','posts.lookup','posts.delta','snapshot.sync','match',
   'work.read','work.save','checkpoint.patch','venues.read','venues.save','flyers.frame.part','flyers.frame.commit','flyers.image.part','flyers.image.commit','flyer-retries.claim','flyer-retries.complete']);
 const validRun = id => typeof id === 'string' && /^[-a-zA-Z0-9_:]{1,128}$/.test(id);
 const validHash = value => /^[a-f0-9]{64}$/.test(value || '');
@@ -85,6 +86,7 @@ export async function syncSnapshot(db, apps) {
   const next={inboxVersion:1,readAt:upstream.readAt,window:upstream.window,...pages.manifest,referencesHash,
     capabilities:{frameUpload:upstream.frameUploadVersion===1?1:0,snapshotDelta:upstream.deltaVersion===1?1:0,imageUpload:upstream.imageUploadVersion===1?1:0,appsScriptVersion:upstream.discoveryVersion||null}};
   // Content-addressed records make interrupted syncs harmless. Publish the head last with CAS.
+  await retireParts(db,head,{...next,index});
   const saved=await setMeta(db,'snapshot-head',next,previous?.version||0);
   return {inboxVersion:1,readAt:next.readAt,window:next.window,snapshotVersion:saved.version,
     counts:Object.fromEntries(['events','calendar','intake'].map(kind=>[kind,index.filter(r=>r.kind===kind).length])),
@@ -163,25 +165,8 @@ function frameSource(source) {
   const postUrl='https://www.instagram.com/p/'+sourceReference(source.postUrl).slice(3)+'/';
   return source.kind==='image'?{postUrl,kind:'image',verified:true}:{postUrl,seconds:source.seconds,verified:true};
 }
-// Sweep one run per hour in root-key order, including finished runs. Collection
-// receipts live outside these five namespaces. Keep current parts and a seven-day
-// window for in-flight writers/readers; compare against the root in the DELETE.
-async function sweepJournal(db,currentPrefix) {
-  const marker='journal-gc:cursor',prior=await meta(db,marker),stamp=Date.now();
-  if(prior?.value?.at>stamp-3600000)return;
-  const after=prior?.value?.key||'pipeline:';
-  const find=after=>db.prepare("SELECT key FROM discovery_meta WHERE key>? AND key<'pipeline;' AND key LIKE '%:state:0' ORDER BY key LIMIT 1").bind(after).first();
-  const picked=await find(after)||await find('pipeline:'),root=picked?.key||currentPrefix+'state:0',prefix=root.slice(0,-7);
-  await setMeta(db,marker,{key:root,at:stamp},prior?.version||0);
-  await db.prepare(`DELETE FROM discovery_meta WHERE key IN (
-    SELECT p.key FROM discovery_meta p JOIN json_each('["inputs","media","review","venues","metrics"]') s
-      ON p.key GLOB (?1||s.value||':[0-9]*') AND substr(p.key,length(?1||s.value||':')+1) NOT GLOB '*[^0-9]*'
-    WHERE p.key>=?1 AND p.key<?2 AND p.updated_at<?3 AND NOT EXISTS (
-      SELECT 1 FROM discovery_meta r,json_each(r.value,'$.manifest') section,json_each(section.value,'$.parts') part
-      WHERE r.key=?4 AND p.key=?1||part.value) LIMIT 100)`)
-    .bind(prefix,prefix+'\uffff',new Date(stamp-7*86400000).toISOString(),root).run();
-}
 export async function performanceAction(db, action, body, apps) {
+  if(action==='storage.sweep')return sweepStorage(db);
   if(action.startsWith('flyers.image.')){body={...body,kind:'image',...(body.source?{source:{...body.source,kind:'image'}}:{})};action=action.replace('flyers.image.','flyers.frame.');}
   if(action.startsWith('flyer-retries.'))return flyerRecoveryAction(db,action,body);
   if(action==='pipeline.bootstrap') {
@@ -275,9 +260,9 @@ export async function performanceAction(db, action, body, apps) {
       return {version:previous.version,recovered:true};
     }
     if(!isRoot && previous && body.format===2 && body.version===0)return {occupied:true};
-    const saved=await setMeta(db,prefix+body.key,body.value,body.version);
-    if(isRoot && body.format===2) {try {await sweepJournal(db,prefix);}catch{/* Cleanup never invalidates a committed checkpoint. */}}
-    return saved;
+    if(isRoot && previous?.value?.state?.archivedAt)throw new Error('This delivered journal has been archived.');
+    if(isRoot && previous && previous.version===body.version)await retireParts(db,previous.value,body.value,prefix);
+    return setMeta(db,prefix+body.key,body.value,body.version);
   }
   if(action==='venues.read'||action==='venues.save') {
     if(!['vals','dolphin','wow','searches'].includes(body.source)) throw new Error('Choose an authorized free discovery source.');
