@@ -23,6 +23,7 @@ test('cleanup expires only delivered raw work; owners, incomplete runs, receipts
   const db=sqliteD1();
   await setMeta(db,'checkpoint',{activeRun:'active'},0);
   await run(db,'old',8,'delivered_with_coverage_gaps');
+  db._sql.exec("INSERT INTO discovery_meta(key,value,updated_at) VALUES('other:opaque','not JSON','2000'),('pipeline:old:media:17','unquoted legacy text','2000')");
   await run(db,'recent',6);
   await run(db,'active',10);
   await run(db,'interrupted',15,'blocked','awaiting_review');
@@ -31,7 +32,8 @@ test('cleanup expires only delivered raw work; owners, incomplete runs, receipts
   await setMeta(db,'pipeline:old:inputs:1-extra','not a chunk',0);
   await setMeta(db,'pipeline:old:media:5','new generation',0);
   const result=await sweepStorage(db);
-  assert.equal(result.archived,1);assert.equal(result.parts,8);
+  assert.equal(result.archived,1);assert.equal(result.parts,9);
+  assert.equal(db._sql.prepare("SELECT value FROM discovery_meta WHERE key='other:opaque'").get().value,'not JSON');
   const root=await meta(db,'pipeline:old:state:0');
   assert.deepEqual(Object.keys(root.value.manifest).sort(),['metrics','venues']);
   assert.ok(root.value.state.progress.flyers.proof);

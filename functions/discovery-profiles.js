@@ -3,8 +3,8 @@
 export async function latestProfileCheck(db) {
   const row=await db.prepare(`SELECT r.day, json_extract(m.value,'$.state.collection.status') AS status,
     json_extract(m.value,'$.state.collection.profileCoverage') AS coverage
-    FROM discovery_runs r JOIN discovery_meta m ON m.key='pipeline:'||r.id||':state:0'
-    WHERE json_extract(m.value,'$.state.collection.actorRunId') IS NOT NULL
+    FROM discovery_runs r CROSS JOIN discovery_meta m ON m.key='pipeline:'||r.id||':state:0'
+    WHERE json_extract(CASE WHEN json_valid(m.value) THEN m.value END,'$.state.collection.actorRunId') IS NOT NULL
     AND (json_extract(m.value,'$.state.collection.finishedAt') IS NOT NULL OR
          json_type(m.value,'$.state.collection.profileCoverage')='object')
     ORDER BY r.day DESC, json_extract(m.value,'$.state.collection.finishedAt') DESC LIMIT 1`).first();

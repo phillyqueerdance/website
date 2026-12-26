@@ -19,9 +19,11 @@ export async function retireParts(db,previous,next,prefix='') {
     .bind(now(),JSON.stringify(removed)).run();
 }
 
+// CROSS JOIN fixes loop order: fetch the exact root by key before testing
+// its JSON. Other discovery_meta entries can be opaque binary/text fragments.
 const inactive=`EXISTS (SELECT 1 FROM discovery_meta c WHERE c.key='checkpoint'
-  AND json_valid(c.value) AND json_type(c.value)='object'
-  AND coalesce(json_extract(c.value,'$.activeRun'),'')<>r.id)`;
+  AND CASE WHEN json_valid(c.value) THEN json_type(c.value)='object'
+      AND coalesce(json_extract(c.value,'$.activeRun'),'')<>r.id ELSE 0 END)`;
 const delivered=`r.status IN ('delivered','delivered_with_coverage_gaps') AND ${inactive}`;
 
 // Detach heavy sections in a single guarded update. A crash before deletion
@@ -30,7 +32,7 @@ async function compact(db,cutoff) {
   const change=await db.prepare(`UPDATE discovery_meta SET
     value=json_set(json_remove(value,'$.manifest.inputs','$.manifest.media','$.manifest.review'),'$.state.archivedAt',?),
     version=version+1,updated_at=?
-    WHERE key IN (SELECT m.key FROM discovery_runs r JOIN discovery_meta m ON m.key='pipeline:'||r.id||':state:0'
+    WHERE key IN (SELECT m.key FROM discovery_runs r CROSS JOIN discovery_meta m ON m.key='pipeline:'||r.id||':state:0'
       WHERE ${delivered} AND r.updated_at<=? AND m.updated_at<=?
       AND json_extract(m.value,'$.state.phase')='complete'
       AND json_extract(m.value,'$.state.runId')=r.id
@@ -46,11 +48,11 @@ async function obsoleteParts(db,cutoff) {
   return db.prepare(`DELETE FROM discovery_meta WHERE key IN (
     WITH roots AS MATERIALIZED (
       SELECT 'pipeline:'||r.id||':' AS prefix,json_extract(m.value,'$.manifest') AS sections
-      FROM discovery_runs r JOIN discovery_meta m ON m.key='pipeline:'||r.id||':state:0'
+      FROM discovery_runs r CROSS JOIN discovery_meta m ON m.key='pipeline:'||r.id||':state:0'
       WHERE ${delivered} AND json_extract(m.value,'$.state.phase')='complete'
       AND json_extract(m.value,'$.state.runId')=r.id AND json_type(m.value,'$.manifest')='object'
     ), live AS MATERIALIZED (
-      SELECT prefix||part.value AS key FROM roots,json_each(sections) section,json_each(section.value,'$.parts') part
+      SELECT prefix||part.value AS key FROM roots,json_each(sections) section,json_each(CASE WHEN section.type='object' THEN section.value END,'$.parts') part
     )
     SELECT p.key FROM roots CROSS JOIN discovery_meta p
       ON p.key>=prefix AND p.key<prefix||char(65535)
@@ -85,20 +87,25 @@ export function capacity(bytes) {
 export async function sweepStorage(db) {
   const at=now(), cutoff=days=>new Date(Date.parse(at)-days*DAY).toISOString();
   const prior=await meta(db,STATUS);
+  let step='archiving delivered journals';
   try {
     const archived=await compact(db,cutoff(7));
+    step='removing obsolete snapshots';
     const snapshots=await obsoleteSnapshots(db,cutoff(2));
+    step='removing abandoned uploads';
     const fragments=(await db.prepare(`DELETE FROM discovery_meta WHERE key IN
       (SELECT key FROM discovery_meta WHERE (key GLOB 'frame:*' OR key GLOB 'image:*') AND updated_at<=? LIMIT ${LIMIT})`)
       .bind(cutoff(2)).run()).meta.changes;
+    step='cleaning unreferenced journal parts';
     const result=await obsoleteParts(db,cutoff(7)), parts=result.meta.changes;
     const more=archived===4||Math.max(parts,fragments,snapshots)===LIMIT;
     const status={at,more,archived,parts,snapshots,fragments,...capacity(result.meta.size_after)};
+    step='confirming storage status';
     await setMeta(db,STATUS,status,prior?.version||0);
     return status;
   } catch(error) {
     // A full D1 may also reject this alert. The client must always stop and notify.
-    try{await setMeta(db,STATUS,{at,level:'failed'},prior?.version||0);}catch{}
-    throw new Error('Discovery storage cleanup failed. Do not start collection. '+error.message);
+    try{await setMeta(db,STATUS,{at,level:'failed',step},prior?.version||0);}catch{}
+    throw new Error('Discovery storage cleanup failed while '+step+'. Do not start collection. '+error.message);
   }
 }
