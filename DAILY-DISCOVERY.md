@@ -8,7 +8,7 @@ Read the current `main` version on every run. If this document cannot be read,
 report the blocker and do not start paid collection. Do not fall back to an old
 pasted copy or an earlier commit.
 
-The Instagram and venue review runs at its existing 08:00 America/New_York schedule.
+Keep the existing daily Instagram and venue review schedule (09:00 America/New_York).
 Use the actual run date and time in America/New_York.
 It performs the complete source and visual review (collection alone is not completion)
 and delivers findings directly
