@@ -51,10 +51,15 @@
     return titleFontPromise;
   }
 
-  const today = new Intl.DateTimeFormat("en-CA", {
+  const localDate = new Intl.DateTimeFormat("en-CA", {
     timeZone: LOCAL_TIME, year: "numeric", month: "2-digit", day: "2-digit"
-  }).format(new Date());
-  startInput.value = endInput.value = today;
+  });
+  const dateKey = value => {
+    const parts = localDate.formatToParts(new Date(value));
+    const { year, month, day } = Object.fromEntries(parts.map(part => [part.type, part.value]));
+    return `${year}-${month}-${day}`;
+  };
+  startInput.value = endInput.value = dateKey(new Date());
 
   const theme = getComputedStyle(document.documentElement);
   const color = name => theme.getPropertyValue(name).trim();
@@ -80,9 +85,6 @@
   };
   const weekday = key => format(dateForKey(key), { weekday: "long" });
   const posterDate = key => `${weekday(key)}, ${dayPart(key)}`;
-  const dateKey = value => new Intl.DateTimeFormat("en-CA", {
-    timeZone: LOCAL_TIME, year: "numeric", month: "2-digit", day: "2-digit"
-  }).format(new Date(value));
   const nextDay = key => new Date(dateForKey(key).getTime() + 86400000)
     .toISOString().slice(0, 10);
   const stripFlags = value => String(value || "")

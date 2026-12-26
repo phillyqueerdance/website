@@ -14,7 +14,7 @@ function fn(name) {
 const plain=value=>JSON.parse(JSON.stringify(value));
 function setup(){
  const events=Array.from({length:3},(_,i)=>({eventId:`E${i}`,publicTitle:`Event ${i}`,description:'Original',artistIds:['KNOWN','UNRESOLVED'],venueId:'V',publishToWeb:true,explicitQueer:false,revision:`r${i}`,inSyncWindow:true}));
- const state={events,drafts:new Map(),cards:new Map(),capabilities:{bulkSave:true},busy:false,refreshing:false,referencesVersion:'refs'};
+ const state={events,drafts:new Map(),cards:new Map(),uploads:new Set(),capabilities:{bulkSave:true},busy:false,refreshing:false,referencesVersion:'refs'};
  const requests=[],messages=[],timers=[];
  const context=vm.createContext({state,Map,Set,TextEncoder,Date,console,
   elements:{syncProgress:{},saveAllButton:{}},
@@ -23,7 +23,7 @@ function setup(){
   showToast(message){messages.push(message);},setBusy(value){state.busy=value;},
   window:{confirm:()=>true},adminRequest:async(action,body)=>{requests.push({action,body});throw Error('Not configured');}});
  vm.runInContext(client.match(/^const EVENT_LOCATION_FIELDS = .+;$/m)[0],context);
- for(const name of ['baseDraft','draftFor','sameIds','draftIsDirty','draftMatchesEvent','eventSavePayload','saveAllChanges','saveChangedEvents','applySavedEvents','applySavedEvent','applyDashboard'])vm.runInContext(fn(name),context);
+ for(const name of ['baseDraft','draftFor','sameIds','draftIsDirty','draftMatchesEvent','calendarFieldsAreDirty','eventSavePayload','saveAllChanges','saveChangedEvents','applySavedEvents','applySavedEvent','applyDashboard'])vm.runInContext(fn(name),context);
  for(const event of events)state.drafts.set(event.eventId,{...context.baseDraft(event),description:`Edit ${event.eventId}`});
  return {context,state,events,requests,messages,timers};
 }
@@ -33,6 +33,30 @@ test('Save all sends every draft, including filtered events, in exactly one requ
  assert.equal(h.requests.length,1);assert.equal(h.requests[0].action,'admin.savebatch');
  assert.equal(h.requests[0].body.changes.length,3);assert.equal(h.state.drafts.size,0);
  assert.equal(h.state.busy,false);assert.deepEqual(plain(h.requests[0].body.changes[0].artistIds),['KNOWN','UNRESOLVED']);
+});
+test('Save all waits for the upload, then saves only the Drive URL with the original revision',async()=>{
+ const h=setup(), event=h.events[0];
+ h.state.drafts.clear();
+ event.flyerSource='https://example.org/old.jpg';
+ const flyerSource='https://drive.google.com/uc?export=view&id=new-flyer';
+ h.state.drafts.set(event.eventId,{...h.context.baseDraft(event),flyerSource});
+ h.state.uploads.add(event.eventId);
+ await h.context.saveAllChanges();
+ assert.equal(h.requests.length,0);
+ h.state.uploads.clear();
+ h.context.adminRequest=async(action,body)=>{
+   h.requests.push({action,body});
+   return {events:[{...event,flyerSource,flyerUrl:flyerSource,revision:'r2'}]};
+ };
+ await h.context.saveAllChanges();
+ assert.equal(h.requests.length,1);
+ const {action,body:{changes}}=h.requests[0];
+ assert.equal(action,'admin.savebatch');
+ assert.equal(changes.length,1);
+ assert.equal(changes[0].flyerSource,flyerSource);
+ assert.equal(changes[0].expectedRevision,'r0');
+ assert.equal(h.state.drafts.size,0);
+ assert.match(h.messages.at(-1),/website refresh/);
 });
 test('bulk conflict keeps every draft and its original revision without retrying writes',async()=>{
  const h=setup();h.context.adminRequest=async(action,body)=>{h.requests.push({action,body});throw Error('Nothing was saved. E1: Changed since you started editing.');};

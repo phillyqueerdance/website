@@ -71,6 +71,8 @@ const state = {
   cards: new Map(),
   dashboardViews: new Map(),
   feedFlyers: new Map(),
+  flyerPreviews: new Map(),
+  uploads: new Set(),
   flyerRequest: 0,
   busy: false,
   refreshing: false,
@@ -93,17 +95,9 @@ function phillyDateKey(value) {
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
-function isUpcoming(event, todayKey = phillyDateKey(new Date())) {
-  const eventKey =
-    phillyDateKey(
-      event.end || event.start
-    );
-
-  return Boolean(
-    eventKey &&
-    todayKey &&
-    eventKey >= todayKey
-  );
+function isUpcoming(event, now = new Date()) {
+  // Use the Philadelphia start date only if no end time was supplied.
+  return event.end ? Date.parse(event.end) > +now : phillyDateKey(event.start) >= phillyDateKey(now);
 }
 
 function normalizeListingName(value) {
@@ -137,7 +131,7 @@ function similarListingTitles(left, right) {
       shorter.slice(mismatch + 2) === longer.slice(mismatch + 2));
 }
 
-function findPossibleDuplicates(events, today, now) {
+function findPossibleDuplicates(events, now) {
   const { cleanTitle, undisclosed } = window.QDPEventMetadata;
   const { dayKey } = window.QDPLiveCalendar;
   const currentNight = dayKey(now);
@@ -151,7 +145,7 @@ function findPossibleDuplicates(events, today, now) {
     if (!title || !Number.isFinite(start)) continue;
 
     const night = dayKey(start);
-    if (night < currentNight && !isUpcoming(event, today)) continue;
+    if (night < currentNight && !isUpcoming(event, now)) continue;
 
     const place = String(event.venueName || event.location || "");
     const venueId = event.venueId?.trim().toUpperCase();
@@ -180,8 +174,7 @@ function findPossibleDuplicates(events, today, now) {
 function dashboardEventViews(events, feedFlyers, now = new Date()) {
   const active = events.filter(event => !event.removedFromSheet);
   const integrityEvents = active.filter(event => !/^\(DELETED ENTRY\)/i.test(event.publicTitle || event.title));
-  const today = phillyDateKey(now);
-  const upcoming = active.filter(event => isUpcoming(event, today));
+  const upcoming = active.filter(event => isUpcoming(event, now));
   const missingFlyers = [];
   let unknownFlyers = 0;
   for (const event of integrityEvents) {
@@ -201,8 +194,9 @@ function dashboardEventViews(events, feedFlyers, now = new Date()) {
       ["missing-flyer", missingFlyers],
       ["missing-venue", upcoming.filter(event => !event.venueId?.trim())],
       ["missing-description", integrityEvents.filter(event => event.deferred ? !event.hasDescription : !event.description?.trim())],
-      ["possible-duplicate", findPossibleDuplicates(integrityEvents, today, now)]
+      ["possible-duplicate", findPossibleDuplicates(integrityEvents, now)]
     ]),
+    upcomingCount: upcoming.length,
     integrityEvents,
     unknownFlyers
   };
@@ -558,7 +552,7 @@ function updateGlobalControls() {
       ? state.status.pendingOutsideWindowCount || 0
       : 0;
 
-  const writesBlocked = state.busy || state.refreshing;
+  const writesBlocked = state.busy || state.refreshing || state.uploads.size > 0;
   elements.pullButton.disabled = writesBlocked || unsaved > 0;
 
   elements.pushButton.disabled =
@@ -571,7 +565,8 @@ function updateGlobalControls() {
     ? "Saves every edited event together, including edits hidden by your current filter."
     : "Bulk saving needs the updated Apps Script with Google Sheets API enabled. Individual Save remains available.";
 
-  elements.refreshButton.disabled = state.busy || state.refreshing;
+  if (state.uploads.size) elements.saveAllHelp.textContent = "Waiting for flyer uploads to finish…";
+  elements.refreshButton.disabled = writesBlocked;
   elements.searchInput.disabled = state.busy;
   elements.filterSelect.disabled = state.busy;
 
@@ -606,12 +601,11 @@ function visibleEvents() {
   const filter = elements.filterSelect.value;
   const events = state.dashboardViews.get(filter) || state.events;
   const now = new Date();
-  const today = phillyDateKey(now);
   const coverageDay = filter.startsWith("coverage:") ? filter.slice(9) : "";
 
   return events.filter(event => {
     if (filter === "integrity-event") return event.eventId === state.integrityEventId;
-    if (filter === "upcoming" && !isUpcoming(event, today)) return false;
+    if (filter === "upcoming" && !isUpcoming(event, now)) return false;
     if (coverageDay && (event.removedFromSheet || !hasWebsiteListing(event) ||
         phillyDateKey(event.start) !== coverageDay || !window.QDPLiveCalendar.isVisible(event, +now))) return false;
     const draft = state.drafts.get(event.eventId) || event;
@@ -737,8 +731,11 @@ function updateCardState(
   const resetButton =
     card.querySelector(".reset-button");
 
-  saveButton.disabled = state.busy || state.refreshing || !dirty;
-  resetButton.disabled = state.busy || !dirty;
+  const uploading = state.uploads.has(event.eventId);
+  saveButton.disabled = state.busy || state.refreshing || uploading || !dirty;
+  resetButton.disabled = state.busy || uploading || !dirty;
+  card.querySelector(".choose-flyer").disabled = state.busy || state.refreshing || uploading;
+  card.querySelector(".flyer-source-input").disabled = state.busy || uploading;
 
   const badge =
     card.querySelector(".sync-badge");
@@ -749,7 +746,7 @@ function updateCardState(
   } else if (dirty && draft.expectedRevision && draft.expectedRevision !== event.revision) {
     badge.textContent = "Changed in Sheet; review before saving";
     badge.classList.add("needs-push");
-  } else if (calendarDirty) {
+  } else if (calendarDirty || draft.flyerSource !== event.flyerSource) {
     badge.textContent = "Unsaved";
     badge.classList.add("needs-push");
   } else if (event.needsPush) {
@@ -811,7 +808,10 @@ function renderEventFlyer(card, event) {
   const link = card.querySelector(".event-flyer-link");
   const image = link.querySelector("img");
   const status = card.querySelector(".event-flyer-status");
-  const url = eventFlyerUrl(event, state.feedFlyers);
+  const source = draftFor(event).flyerSource;
+  const url = source === event.flyerSource
+    ? eventFlyerUrl(event, state.feedFlyers)
+    : window.QDPEventMetadata.image({ flyerUrl: source });
   link.hidden = !url;
   status.hidden = Boolean(url);
   status.textContent = "No flyer";
@@ -830,7 +830,9 @@ function renderEventFlyer(card, event) {
     status.hidden = false;
     status.textContent = "Flyer unavailable";
   };
-  image.src = url.replace(/^(https:\/\/lh3\.googleusercontent\.com\/d\/[\w-]+)=w\d+$/, "$1=w640");
+  const local = state.flyerPreviews.get(event.eventId);
+  image.src = local && local.source === source ? local.preview :
+    url.replace(/^(https:\/\/lh3\.googleusercontent\.com\/d\/[\w-]+)=w\d+$/, "$1=w640");
 }
 
 async function refreshFeedFlyers() {
@@ -915,6 +917,42 @@ function renderEvent(event, venueOptions) {
   if (typeof event.flyerSource === "string") {
     card.querySelector(".flyer-source-field").hidden = false;
     flyerInput.value = draft.flyerSource;
+    card.querySelector(".flyer-upload").hidden = false;
+    const choose = card.querySelector(".choose-flyer");
+    const picker = card.querySelector(".flyer-file");
+    const status = card.querySelector(".flyer-upload-status");
+    choose.addEventListener("click", () => picker.click());
+    picker.addEventListener("change", async () => {
+      const file = picker.files[0];
+      picker.value = "";
+      if (!file || state.busy || state.refreshing || state.uploads.has(event.eventId)) return;
+      state.uploads.add(event.eventId);
+      status.classList.remove("error");
+      status.textContent = "Uploading to Drive…";
+      updateCardState(card, event);
+      updateGlobalControls();
+      try {
+        const upload = await window.QDPUploadFlyer(file, publicTitleInput.value || event.eventId);
+        state.flyerPreviews.set(event.eventId, upload);
+        flyerInput.value = upload.source;
+        storeDraft();
+        renderEventFlyer(card, event);
+        status.textContent = upload.source === event.flyerSource
+          ? "This flyer is already saved." : "Uploaded to Drive. Save to update this event.";
+      } catch (error) {
+        status.classList.add("error");
+        status.textContent = error.message || "Could not upload the flyer. Try again.";
+      } finally {
+        state.uploads.delete(event.eventId);
+        updateCardState(card, event);
+        updateGlobalControls();
+      }
+    });
+    flyerInput.addEventListener("input", () => {
+      status.textContent = "";
+      storeDraft();
+    });
+    flyerInput.addEventListener("change", () => renderEventFlyer(card, event));
   }
 
   const artistPicker =
@@ -1028,7 +1066,6 @@ function renderEvent(event, venueOptions) {
   publicTitleInput.addEventListener("input", storeDraft);
   for (const [field, input] of locationInputs) input.addEventListener(field === "neighborhood" ? "change" : "input", storeDraft);
   partyInput.addEventListener("change", storeDraft);
-  flyerInput.addEventListener("input", storeDraft);
   descriptionInput.addEventListener(
     "input",
     () => {
@@ -1112,6 +1149,7 @@ function renderEvent(event, venueOptions) {
       "click",
       () => {
         state.drafts.delete(event.eventId);
+        state.flyerPreviews.delete(event.eventId);
         state.cards.delete(event.eventId);
         renderEvents();
         updateGlobalControls();
@@ -1267,8 +1305,11 @@ function paintEvents(events) {
 }
 
 function renderDashboard() {
-  const { views, integrityEvents, unknownFlyers } = dashboardEventViews(state.events, state.feedFlyers);
+  const { views, integrityEvents, unknownFlyers, upcomingCount } = dashboardEventViews(state.events, state.feedFlyers);
   state.dashboardViews = views;
+  // The Sheet's counts use calendar dates, while Upcoming uses end times.
+  elements.upcomingCount.textContent = String(upcomingCount);
+  elements.hiddenCount.textContent = String(views.get("hidden-upcoming").length);
   for (const button of elements.reviewButtons) {
     const count = views.get(button.dataset.eventView).length;
     button.querySelector("strong").textContent = count;
@@ -1345,12 +1386,6 @@ function renderStatus() {
   elements.websiteCount.textContent =
     String(state.status.websiteEventCount);
 
-  elements.upcomingCount.textContent =
-    String(state.status.upcomingSheetEventCount);
-
-  elements.hiddenCount.textContent =
-    String(state.status.hiddenUpcomingCount);
-
   elements.activeCount.textContent =
     String(state.status.activeSheetEventCount);
 
@@ -1379,8 +1414,6 @@ function updateStatusFromEvents() {
   }
 
   const active = state.events.filter(event => !event.removedFromSheet);
-  const today = phillyDateKey(new Date());
-  const upcoming = active.filter(event => isUpcoming(event, today));
   const pending = active.filter(event => event.needsPush);
   const pendingInWindow = pending.filter(
     event => event.inSyncWindow
@@ -1394,11 +1427,8 @@ function updateStatusFromEvents() {
     pendingOutsideWindowCount:
       pending.length - pendingInWindow.length,
     activeSheetEventCount: active.length,
-    upcomingSheetEventCount: upcoming.length,
     websiteEventCount:
-      active.filter(appearsOnWebsite).length,
-    hiddenUpcomingCount:
-      upcoming.filter(event => !event.publishToWeb).length
+      active.filter(appearsOnWebsite).length
   };
 }
 
@@ -1451,11 +1481,13 @@ function applyDashboard(result, { preserveDrafts = false } = {}) {
 }
 
 async function refreshDashboard({ discardDrafts = false, preserveDrafts = false, quiet = false } = {}) {
+  if (state.uploads.size) return;
   if (unsavedCount() && !discardDrafts && !preserveDrafts && !window.confirm('Refresh and discard your unsaved edits?')) return;
   if (quiet) { state.refreshing = true; updateGlobalControls(); state.cards.forEach(({card,event}) => updateCardState(card,event)); }
   else setBusy(true);
   try {
     const result = await adminRequest('admin.bootstrap', { referencesVersion: state.referencesVersion, firstWeekOnly: !preserveDrafts });
+    if (!preserveDrafts) state.flyerPreviews.clear();
     applyDashboard(result, { preserveDrafts });
     void refreshFeedFlyers();
     void window.QDPAdminIntegrity?.refresh();
@@ -1473,7 +1505,7 @@ async function refreshDashboard({ discardDrafts = false, preserveDrafts = false,
 }
 
 async function runSync(kind) {
-  if (state.busy || state.refreshing) return;
+  if (state.busy || state.refreshing || state.uploads.size) return;
   if (unsavedCount()) {
     showToast('Save or reset your unsaved edits before syncing.', true); return;
   }
@@ -1581,7 +1613,7 @@ elements.sortSelect.addEventListener("change", renderEvents);
 window.addEventListener(
   "beforeunload",
   event => {
-    if (unsavedCount() > 0) {
+    if (unsavedCount() > 0 || state.uploads.size) {
       event.preventDefault();
       event.returnValue = "";
     }
@@ -1634,11 +1666,14 @@ async function saveAllChanges() {
 
 async function saveChangedEvents(events, batch) {
   if (state.busy || state.refreshing) return;
+  if (state.uploads.size && (batch || events.some(event => state.uploads.has(event.eventId)))) return;
   const changes = events.map(eventSavePayload);
   const invalid = changes.find(change => !change.publicTitle.trim());
   if (invalid) { showToast(`${invalid.eventId}: Public title cannot be blank. Nothing was saved.`, true); return; }
   if (changes.length > 500) { showToast('Save all supports up to 500 edited events. Save some individually first, then save the rest together.', true); return; }
   const payload = batch ? { changes } : changes[0];
+  const flyerOnly = events.every((event, i) => changes[i].flyerSource !== event.flyerSource &&
+    !calendarFieldsAreDirty(event, draftFor(event)));
   if (new TextEncoder().encode(JSON.stringify(payload)).length > 2 * 1024 * 1024) {
     showToast('These edits contain too much text for one save. Save some events individually first.', true); return;
   }
@@ -1647,7 +1682,10 @@ async function saveChangedEvents(events, batch) {
   try {
     const result = await adminRequest(batch ? 'admin.savebatch' : 'admin.save', payload);
     applySavedEvents(result, changes.map(change => change.eventId));
-    showToast(`${changes.length === 1 ? 'Event saved' : `${changes.length} events saved together`}. Push when ready to update Calendar.`);
+    const saved = changes.length === 1 ? "Event saved" : `${changes.length} events saved together`;
+    showToast(flyerOnly
+      ? saved + ". Published listings update on the next website refresh."
+      : saved + ". Push when ready to update Calendar.");
   } catch (error) {
     let recovered = false;
     if (/404|fetch|network|load failed|temporarily unavailable|invalid confirmation/i.test(error.message || '')) {

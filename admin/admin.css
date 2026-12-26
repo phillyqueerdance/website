@@ -684,6 +684,23 @@ select:focus-visible {
   font-size: .82rem;
 }
 
+.choose-flyer {
+  width: 100%;
+  justify-content: center;
+  padding: 0 6px;
+  margin-top: 9px;
+  font-size: .86rem;
+}
+
+.flyer-upload-status:not(:empty) {
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: .81rem;
+  line-height: 1.4;
+}
+
+.flyer-upload-status.error { color: var(--red); }
+
 .event-card.is-explicit-queer {
   border-color: rgb(183 23 197 / 0.42);
   background:

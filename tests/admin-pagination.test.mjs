@@ -19,7 +19,7 @@ const future = Array.from({length: 34}, (_, i) => event("N" + String(i).padStart
   new Date(Date.parse("2026-03-13T04:00:00Z") + 86400000 * i).toISOString(),
   i === 30 ? {description: "Waltz", needsPush: true, venueId: "", publishToWeb: false} : {}));
 const week = [
-  event("Ongoing", "2026-03-05T23:30:00-05:00", {end: "2026-03-06T02:00:00-05:00"}),
+  event("Ongoing", "2026-03-05T23:30:00-05:00", {end: "2026-03-06T09:01:00-05:00"}),
   event("First", "2026-03-06T00:00:00-05:00"),
   event("Last", "2026-03-13T03:59:59Z")
 ];
@@ -105,6 +105,22 @@ async function dashboard(events) {
   await ctx.renderEvents();
   return {ctx, dom, state, requests};
 }
+
+test("Upcoming excludes earlier and just-ended events but keeps overnight events until their exact end", async () => {
+  const expired = [
+    event("Over", "2026-03-05T23:30:00-05:00", {end:"2026-03-06T02:00:00-05:00", publishToWeb:false}),
+    event("Just ended", "2026-03-06T06:00:00-05:00", {end:now, venueId:""})
+  ];
+  const {ctx, dom, state, requests} = await dashboard([...expired, ...week, ...future]);
+  assert.deepEqual(dom.cards, ["Ongoing","First","Last"]);
+  assert.equal(requests.length, 0);
+  assert.ok(state.events.filter(e => expired.some(x => x.eventId === e.eventId)).every(e => e.deferred));
+  assert.equal(state.dashboardViews.get("hidden-upcoming").length, 1);
+  assert.equal(state.dashboardViews.get("missing-venue").length, 1);
+  dom.filterSelect.value = "all";
+  await ctx.renderEvents();
+  assert.ok(expired.every(e => dom.cards.includes(e.eventId)));
+});
 
 test("scrolling loads 15 at a time, ignores duplicate triggers, retains drafts and stops after the partial page", async () => {
   const {ctx, dom, state, requests} = await dashboard([...week,...future]);

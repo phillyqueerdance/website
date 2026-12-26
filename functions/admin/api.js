@@ -474,7 +474,8 @@ function firstWeek(context, email, payload, now = new Date()) {
   const events = [], deferred = [];
   for (const event of payload.events) {
     const start = localDay(event.start);
-    if (start && start < before && localDay(event.end || event.start) >= today) events.push(event);
+    const upcoming = event.end ? Date.parse(event.end) > +now : start >= today;
+    if (start && start < before && upcoming) events.push(event);
     else deferred.push(event);
   }
   // Keep the counts, integrity checks, filters and sort order calendar-wide.

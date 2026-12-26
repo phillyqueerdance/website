@@ -17,8 +17,8 @@
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="apple-touch-icon" href="/favicon.png">
   <link rel="stylesheet" href="/poster-theme.css?v=20260926-01">
-  <link rel="stylesheet" href="/admin/admin.css?v=20261226-pages">
-  <link rel="stylesheet" href="/admin/post-generator.css?v=20261020-queer-filter-1">
+  <link rel="stylesheet" href="/admin/admin.css?v=20261226-flyer">
+  <link rel="stylesheet" href="/admin/post-generator.css?v=20261226-dates">
   <link rel="stylesheet" href="/admin/analytics.css?v=20261120-free-analytics-1">
 </head>
 
@@ -194,8 +194,12 @@
         </div>
       </div>
       <form id="postForm" class="post-form">
-        <label>First date <input id="postStart" type="date" required></label>
-        <label>Last date <input id="postEnd" type="date" required></label>
+        <div class="post-range">
+          <input id="postStart" type="hidden">
+          <input id="postEnd" type="hidden">
+          <button class="admin-page-link" type="button" id="chooseDates" aria-haspopup="dialog" aria-controls="postCalendar" aria-describedby="postDates">Choose Dates</button>
+          <output id="postDates"></output>
+        </div>
         <label class="switch-control post-filter-control">
           <input id="postQueerOnly" class="explicit-input" type="checkbox" role="switch" aria-describedby="postQueerOnlyHelp">
           <span class="toggle" aria-hidden="true"></span>
@@ -206,6 +210,22 @@
         </label>
         <button id="generatePost" class="post-generate" type="submit">Generate Post</button>
       </form>
+      <dialog id="postCalendar" aria-labelledby="postDatePrompt" aria-describedby="postDateHint">
+        <h3 id="postDatePrompt" aria-live="polite"></h3>
+        <div class="post-month-nav">
+          <button type="button" id="postPrevMonth" aria-label="Previous month">‹</button>
+          <strong id="postMonth" aria-live="polite"></strong>
+          <button type="button" id="postNextMonth" aria-label="Next month">›</button>
+        </div>
+        <div class="post-weekdays" aria-hidden="true">
+          <span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span>
+        </div>
+        <div id="postDays" role="group" aria-labelledby="postMonth"></div>
+        <div class="post-date-footer">
+          <span id="postDateHint">For one day, pick it twice.</span>
+          <button type="button" id="cancelDates">Cancel</button>
+        </div>
+      </dialog>
       <p class="post-help">Creates a title slide, calendar pages, and one framed flyer image per published event. On iPhone, tap Save to Photos, then choose Save Image in the share sheet. If Save Image is missing, download the PNG, open it in Files, and use Share → Save Image.</p>
       <p id="postStatus" class="post-status" role="status" aria-live="polite"></p>
       <div id="postShareTools" class="post-share-tools" hidden>
@@ -295,7 +315,14 @@
         <a class="event-flyer-link" target="_blank" rel="noopener noreferrer" hidden>
           <img alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">
         </a>
-        <figcaption class="event-flyer-status">No flyer</figcaption>
+        <figcaption>
+          <div class="event-flyer-status">No flyer</div>
+          <div class="flyer-upload" hidden>
+            <input class="flyer-file" type="file" accept="image/*" hidden>
+            <button class="choose-flyer admin-page-link" type="button">Choose new flyer</button>
+            <div class="flyer-upload-status" role="status"></div>
+          </div>
+        </figcaption>
       </figure>
       <div class="event-card-main">
         <div class="event-card-header">
@@ -435,8 +462,10 @@
   <script src="/live-calendar.js?v=20261019-calendar-cutoff-1"></script>
   <script src="/admin/profile-editor.js?v=20261117-neighborhoods"></script>
   <script src="/admin/integrity.js?v=20261117-admin-locations"></script>
-  <script src="/admin/admin.js?v=20261226-pages"></script>
-  <script src="/admin/post-generator.js?v=20261119-final-pages"></script>
+  <script src="/admin/flyer-upload.js?v=20261226-flyer"></script>
+  <script src="/admin/admin.js?v=20261226-flyer"></script>
+  <script src="/admin/post-generator.js?v=20261226-dates"></script>
+  <script src="/admin/post-dates.js?v=20261226-dates"></script>
   <script src="/admin/analytics-summary.js?v=20261203-01"></script>
 </body>
 </html>
