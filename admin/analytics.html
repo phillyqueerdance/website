@@ -7,8 +7,10 @@
   <meta name="theme-color" content="#111114">
   <title>Analytics | QDP Admin</title>
   <link rel="icon" type="image/png" href="/favicon.png">
-  <link rel="stylesheet" href="/admin/admin.css?v=20261117-admin-locations">
+  <link rel="stylesheet" href="/admin/admin.css?v=20261226-pages">
   <link rel="stylesheet" href="/admin/analytics.css?v=20261120-search-console-1">
+  <script src="/live-calendar.js?v=20261019-calendar-cutoff-1" defer></script>
+  <script src="/admin/calendar-coverage.js?v=20261226-1" defer></script>
   <script src="/admin/analytics.js?v=20261120-free-analytics-1" defer></script>
   <script src="/admin/search-console.js?v=20261120-search-console-1" defer></script>
 </head>
@@ -96,6 +98,37 @@
         <p class="field-help">Opening a share dialog does not prove a share was sent. Calendar, directions and external clicks do not prove a save, ticket purchase or attendance. Rankings show recorded activity, not a recommendation.</p>
       </section>
     </div>
+
+    <section class="dashboard-panel calendar-coverage" aria-labelledby="coverageHeading">
+      <div class="section-heading coverage-heading">
+        <h2 id="coverageHeading">Calendar coverage</h2>
+        <p class="dashboard-note" id="coverageHelp">Published events · next 4 weeks</p>
+      </div>
+      <p class="dashboard-note" id="coverageStatus" role="status">Loading calendar coverage…</p>
+      <table class="coverage-table" aria-labelledby="coverageHeading" aria-describedby="coverageHelp">
+        <thead>
+          <tr>
+            <th scope="col">Sun</th>
+            <th scope="col">Mon</th>
+            <th scope="col">Tue</th>
+            <th scope="col">Wed</th>
+            <th scope="col">Thu</th>
+            <th scope="col">Fri</th>
+            <th scope="col">Sat</th>
+          </tr>
+        </thead>
+        <tbody id="coverageBody"></tbody>
+      </table>
+      <div class="coverage-key" aria-hidden="true">
+        <span>Fewer events</span>
+        <span class="coverage-swatch" data-level="0"></span>
+        <span class="coverage-swatch" data-level="1"></span>
+        <span class="coverage-swatch" data-level="2"></span>
+        <span class="coverage-swatch" data-level="3"></span>
+        <span class="coverage-swatch" data-level="4"></span>
+        <span>More events</span>
+      </div>
+    </section>
 
     <section id="googleSearchPanel" class="dashboard-panel analytics-panel" aria-labelledby="googleSearchHeading">
       <div class="section-heading"><h2 id="googleSearchHeading">Google Search</h2><button id="searchRefresh" class="quiet-button" type="button" hidden>Refresh search data</button></div>

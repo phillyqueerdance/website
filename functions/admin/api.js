@@ -6,6 +6,7 @@ const DEFAULT_APPS_SCRIPT_URL =
 
 const ALLOWED_ACTIONS = new Set([
   "admin.bootstrap",
+  "admin.events",
   "admin.status",
   "admin.save",
   "admin.savebatch",
@@ -435,6 +436,95 @@ async function addIndexVenueChoices(env, payload) {
     .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
 }
 
+const philly = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit"
+});
+
+function localDay(value) {
+  const date = new Date(value);
+  if (!Number.isFinite(+date)) return "";
+  const parts = Object.fromEntries(philly.formatToParts(date).map(p => [p.type, p.value]));
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+// The Apps Script bootstrap is a single read. Keep deferred records in a
+// short-lived, named Workers cache, separate from the public response cache.
+// Every page is authenticated, including cache hits. A miss only costs a read.
+function snapshotKey(context, id) {
+  return new Request(new URL("/admin/api?snapshot=" + id, context.request.url));
+}
+
+function rememberEvents(context, email, events) {
+  const id = crypto.randomUUID();
+  if (events.length && globalThis.caches?.open) {
+    context.waitUntil(caches.open("qdp-admin-events-v1").then(cache =>
+      cache.put(snapshotKey(context, id), Response.json({ email, events }, {
+        headers: { "Cache-Control": "max-age=600" }
+      }))
+    ).catch(() => {}));
+  }
+  return id;
+}
+
+function firstWeek(context, email, payload, now = new Date()) {
+  const today = localDay(now);
+  const end = new Date(today + "T00:00:00Z");
+  end.setUTCDate(end.getUTCDate() + 7);
+  const before = end.toISOString().slice(0, 10);
+  const events = [], deferred = [];
+  for (const event of payload.events) {
+    const start = localDay(event.start);
+    if (start && start < before && localDay(event.end || event.start) >= today) events.push(event);
+    else deferred.push(event);
+  }
+  // Keep the counts, integrity checks, filters and sort order calendar-wide.
+  // Only complete rows are editable. Never include revisions or media here.
+  const eventIndex = deferred.map(event => ({
+    deferred: true, eventId: event.eventId, publicTitle: event.publicTitle,
+    start: event.start, end: event.end, calendarUpdatedAt: event.calendarUpdatedAt,
+    publishToWeb: event.publishToWeb, needsPush: event.needsPush, inSyncWindow: event.inSyncWindow,
+    venueId: event.venueId, venueName: event.venueName, location: event.location,
+    artistIds: event.artistIds || [], hasDescription: !!event.description?.trim(),
+    hasFlyer: Object.hasOwn(event, "flyerUrl") ? /^https?:\/\//i.test(event.flyerUrl) : undefined
+  }));
+  return { ...payload, events, eventIndex, snapshot: rememberEvents(context, email, deferred), before };
+}
+
+async function eventPage(context, email, body) {
+  const { ids, search } = body;
+  const validSearch = typeof search === "string" && search.trim() && search.length <= 20000 && ids === undefined;
+  const validBatch = search === undefined && Array.isArray(ids) && ids.length > 0 && ids.length <= 15 &&
+    ids.every(id => typeof id === "string" && id.length > 0 && id.length <= 1000);
+  if (!/^[a-f0-9-]{36}$/.test(body.snapshot) || !(validSearch || validBatch)) {
+    return jsonResponse({ error: "Invalid event page." }, 400);
+  }
+  let snapshot = body.snapshot, events;
+  try {
+    const cache = await caches.open("qdp-admin-events-v1");
+    const hit = await cache.match(snapshotKey(context, snapshot));
+    const stored = await hit?.json();
+    if (stored?.email === email) events = stored.events;
+  } catch { /* Cache unavailable. Read the current rows below. */ }
+  if (!events) {
+    const fresh = await requestAppsScriptAdmin(context.env, {
+      action: "admin.bootstrap", referencesVersion: body.referencesVersion
+    });
+    if (fresh.ok !== "yes" || !Array.isArray(fresh.events)) {
+      throw new Error(fresh.error || "Could not load more events.");
+    }
+    events = fresh.events;
+    snapshot = rememberEvents(context, email, events);
+  }
+  if (search) {
+    const query = search.trim().toLowerCase();
+    const matches = events.filter(event => [event.description, event.address, event.neighborhood]
+      .some(value => value?.toLowerCase().includes(query)));
+    return jsonResponse({ ok: "yes", snapshot, matches: matches.map(event => event.eventId) });
+  }
+  const wanted = new Set(ids);
+  return jsonResponse({ ok: "yes", snapshot, events: events.filter(event => wanted.has(event.eventId)) });
+}
+
 export async function onRequestPost(
   context
 ) {
@@ -455,7 +545,7 @@ export async function onRequestPost(
       );
     }
 
-    await verifyAccess(context);
+    const { email } = await verifyAccess(context);
 
     // A verified original may be up to 6 MB before base64 encoding. Keep
     // the larger body allowance reserved for the authenticated backfill save.
@@ -499,6 +589,8 @@ export async function onRequestPost(
       );
     }
 
+    if (action === "admin.events") return await eventPage(context, email, body);
+
     if (action === "admin.integrity.links") {
       if (!Array.isArray(body.links) || body.links.length > 8) {
         return jsonResponse({ error: "Check up to eight links at a time." }, 400);
@@ -511,7 +603,8 @@ export async function onRequestPost(
       for (const row of body.rows) if (row.discovery) validateIdentity(row.discovery);
     }
     if (action === "admin.apifycorrection.stage" && body.discovery) validateIdentity(body.discovery);
-    const upstreamPayload = await requestAppsScriptAdmin(context.env, { ...body, action });
+    const { firstWeekOnly, ...upstream } = body;
+    const upstreamPayload = await requestAppsScriptAdmin(context.env, { ...upstream, action });
     if (upstreamPayload.ok !== "yes") {
       return jsonResponse(
         {
@@ -535,6 +628,9 @@ export async function onRequestPost(
 
     if (action === "admin.bootstrap" && !upstreamPayload.capabilities?.fullVenueReferences) {
       await addIndexVenueChoices(context.env, upstreamPayload);
+    }
+    if (action === "admin.bootstrap" && firstWeekOnly && Array.isArray(upstreamPayload.events)) {
+      return jsonResponse(firstWeek(context, email, upstreamPayload));
     }
 
     return jsonResponse(upstreamPayload);

@@ -69,6 +69,7 @@ function setup(records=[candidate()],options={}) {
     document:{getElementById:id=>{assert.ok(elements.has(id),'Control exists in real HTML: '+id);return elements.get(id);},createElement:tag=>new Element(tag)},
     window:{addEventListener(){}},setTimeout(fn){timers.set(++timerId,fn);return timerId;},clearTimeout(id){timers.delete(id);},downloadReview:(...args)=>downloads.push(args)});
   vm.runInContext(workbook.match(/export const REVIEW_FIELDS = \[[\s\S]*?\n\];/)[0].replace('export ',''),context);
+  vm.runInContext(fs.readFileSync(new URL('../admin/event-time.js',import.meta.url),'utf8'),context);
   vm.runInContext(source,context);
   const settle=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
   const walk=root=>root.children.flatMap(child=>[child,...walk(child)]);
@@ -87,7 +88,7 @@ test('current and recommended fields load automatically in one read without savi
   assert.equal(h.state.records[0].baseline.fields.description,'An older saved comparison.');
   const media=h.find(element=>element.className==='apify-media')[0];
   assert.equal(media.children[0].textContent,'https://www.instagram.com/p/TestPost/');
-  assert.match(media.children[1].textContent,/QDP listing/);
+  assert.match(media.children.at(-1).textContent,/QDP listing/);
   assert.equal(h.elements.get('items').hidden,false);
 });
 test('other correction fields expand from current values and save without promoting them to recommendations',async()=>{
@@ -199,4 +200,87 @@ test('manual checks link directly to Instagram in a new tab, update on refresh a
   await h.elements.get('refresh').emit('click');await h.settle();
   assert.equal(links().length,0);assert.match(box.textContent,/unavailable/);
   assert.equal(h.elements.get('storage-alert').hidden,true);
+});
+
+test('both sets of decisions stay in sync during saves, rollback and locking', async () => {
+  const hold = gate();
+  const h = setup([candidate(), candidate({id:'b'.repeat(64),status:'accepted'})], {saveGate:hold});
+  await h.settle();
+  const [first, second] = h.find(node => node.tagName === 'ARTICLE');
+  const buttons = card => h.walk(card).filter(node => node.dataset.decision);
+  const pressed = card => buttons(card).filter(node => node.attributes['aria-pressed'] === 'true').map(node => node.dataset.decision);
+  assert.equal(buttons(first).length, 6);
+  assert.match(first.children.at(-1).className, /discovery-decision-bottom/);
+  assert.deepEqual(pressed(first), ['WAIT','WAIT']);
+  const pending = buttons(first)[0].emit('click');
+  await h.settle();
+  assert.deepEqual(pressed(first), ['INCLUDE','INCLUDE']);
+  assert.ok(buttons(first).every(b => b.disabled));
+  hold.release(); await pending; await h.settle();
+  await buttons(first)[5].emit('click'); await h.settle();
+  assert.deepEqual(pressed(first), ['EXCLUDE','EXCLUDE']);
+  assert.deepEqual(pressed(second), ['WAIT','WAIT']);
+  assert.ok(buttons(second).every(b => b.disabled));
+  assert.deepEqual(h.requests.filter(r => r.action === 'save').map(r => r.decision), ['INCLUDE','EXCLUDE']);
+  h.state.failSave = true;
+  await buttons(first)[4].emit('click'); await h.settle();
+  assert.deepEqual(pressed(first), ['EXCLUDE','EXCLUDE']);
+});
+
+test('correction previews follow the source, refresh in place and keep the flyer controls editable', async () => {
+  const old = 'https://example.org/current.jpg', proposed = 'https://example.org/suggestion.jpg';
+  const h = setup([correction({changes:{flyer:proposed},selectedFields:['flyer']})],
+    {listings:[{...current,fields:{...current.fields,flyer:old}}]});
+  await h.settle();
+  const media = h.find(n => n.className === 'apify-media')[0];
+  const previews = () => h.walk(media).filter(n => n.tagName === 'IMG').map(n => new URL(n.src,'https://test.example').searchParams.get('url'));
+  assert.equal(media.children[0].href, 'https://www.instagram.com/p/TestPost/');
+  assert.deepEqual(previews(), [old,proposed]);
+  assert.equal(h.find(n => n.tagName === 'IMG').length, 2);
+  assert.equal(h.field('Apply Flyer · A night together').checked, true);
+  const input = h.field('Proposed Flyer · A night together');
+  input.value = 'https://example.org/edit.jpg'; await input.emit('input');
+  for (const callback of [...h.timers.values()]) callback();
+  assert.deepEqual(previews(), [old,input.value]);
+  h.state.listings[0].fields.flyer = 'https://example.org/fresh.jpg';
+  await h.button('Refresh comparison').emit('click'); await h.settle();
+  assert.deepEqual(previews(), [h.state.listings[0].fields.flyer,input.value]);
+  h.state.failListings = true;
+  await h.button('Refresh comparison').emit('click'); await h.settle();
+  assert.deepEqual(previews(), [input.value]);
+});
+
+test('event times and correction times display only local hours and minutes without editing the original baseline', async () => {
+  const lead = candidate();
+  lead.fields.StartTime = '21:04:57';
+  lead.fields.EndTime = '1:06:00.000';
+  const h = setup([lead, correction({id:'b'.repeat(64), changes:{start:'2099-12-20T03:15:57.000Z',end:'2099-12-20T02:30:12'}})]);
+  await h.settle();
+  for (const [label, value] of [['Start time','21:04'],['End time','01:06'],
+    ['Proposed Start time','2099-12-19T22:15'],['Proposed End time','2099-12-20T02:30']]) {
+    const input = h.field(label + ' · A night together');
+    assert.equal(input.step, '60');
+    assert.equal(input.value, value);
+  }
+  assert.equal(h.requests.some(r => r.action === 'save'), false);
+  const start = h.field('Start time · A night together');
+  start.value = '22:19'; await start.emit('input'); await start.emit('change'); await h.settle();
+  assert.deepEqual(h.requests.find(r => r.action === 'save').fields, {StartTime:'22:19'});
+});
+
+test('leaving a field to click a decision includes the edit in one request', async () => {
+  const h = setup(); await h.settle();
+  const input = h.field('Description · A night together');
+  input.value = 'Saved with the decision'; await input.emit('input');
+  h.context.document.activeElement = h.context.document.body = {};
+  await input.emit('change'); await h.settle();
+  const bottom = h.find(n => n.dataset.decision === 'INCLUDE').at(-1);
+  assert.equal(bottom.disabled,false);
+  await bottom.emit('click'); await h.settle();
+  for (const callback of [...h.timers.values()]) callback();
+  await h.settle();
+  const saves = h.requests.filter(r=>r.action === 'save');
+  assert.equal(saves.length,1);
+  assert.equal(saves[0].fields.Description,input.value);
+  assert.equal(saves[0].decision,'INCLUDE');
 });

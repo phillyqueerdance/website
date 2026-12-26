@@ -155,10 +155,17 @@
           input.maxLength = field.maxLength;
           if (field.type === 'long') input.rows = field.label === 'Description' ? 10 : 5;
           else if (field.type === 'date') input.type = /^\d{4}-\d{2}-\d{2}$/.test(field.value) || !field.value ? 'date' : 'text';
-          else if (field.type === 'time') { input.type = /^\d{2}:\d{2}(?::\d{2})?$/.test(field.value) || !field.value ? 'time' : 'text'; input.step = '1'; }
+          else if (field.type === 'time') { input.type = /^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(field.value) || !field.value ? 'time' : 'text'; }
           else if (field.type === 'url') input.type = 'url';
         }
-        input.value = valueFor(field); read = () => input.value; reset = () => { input.value = field.value; };
+        if (input.type === 'time') {
+          QDPEventTime.set(input, valueFor(field));
+          const original = QDPEventTime.minute(field.value);
+          read = () => input.value === original ? field.value : input.value;
+          reset = () => { input.value = original; };
+        } else {
+          input.value = valueFor(field); read = () => input.value; reset = () => { input.value = field.value; };
+        }
         input.addEventListener('input', changed); input.addEventListener('change', changed);
         if (field.label === 'Description') {
           const fit = () => { if (input.style && input.scrollHeight) { input.style.height = 'auto'; input.style.height = Math.max(170, input.scrollHeight + 2) + 'px'; } };
@@ -320,12 +327,15 @@
     if (payload.rejects) renderRejects(payload);
     renderProgress(payload);
   }
+  const timestamp = value => new Date(value).toLocaleString('en-US', {
+    timeZone: 'America/New_York', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit'
+  });
   function renderProgress(payload) {
     const scan = payload.scan;
     el.archiveProgress.hidden = !payload.scanInProgress;
     el.archiveProgress.max = Math.max(1, scan?.total || 1); el.archiveProgress.value = scan?.scanned || 0;
     el.archiveLastScan.textContent = scan ? `${scan.scanned.toLocaleString()} of ${scan.total.toLocaleString()} rows scanned · ${scan.proposed.toLocaleString()} suggestions` +
-      (scan.finishedAt ? ` · Finished ${new Date(scan.finishedAt).toLocaleString()}` : "") : "";
+      (scan.finishedAt ? ` · Finished ${timestamp(scan.finishedAt)}` : "") : "";
     const job = payload.job;
     const messages = { scanning: "Scanning recorded events… You can leave this page; progress is saved.",
       applying: "Applying approved associations to their source records…", "publishing-live": "Publishing current event changes…",
@@ -336,7 +346,7 @@
     if (payload.separatePublish !== true) status('Install the v7.4.22 script replacements and update the existing Apps Script deployment to use separate saving and publishing.', true);
     el.archivePublishNote.textContent = payload.needsPublish ? "Saved archive changes are awaiting publication." :
       "Save all changes writes event edits, approved revisions, and rejections to the sheet. Publish saved changes updates the website separately.";
-    if (payload.lastPublishedAt) el.archivePublishNote.textContent += " Last published " + new Date(payload.lastPublishedAt).toLocaleString() + ".";
+    if (payload.lastPublishedAt) el.archivePublishNote.textContent += " Last published " + timestamp(payload.lastPublishedAt) + ".";
     updateButtons(); scheduleStep();
   }
   function scheduleStep() {

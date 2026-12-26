@@ -41,6 +41,10 @@ vm.runInContext(metadata, context);
 vm.runInContext(calendar, context);
 vm.runInContext(admin.slice(0, admin.indexOf("\nelements.refreshButton.addEventListener(")), context);
 
+const coverageScript = readFileSync(new URL("../admin/calendar-coverage.js", import.meta.url), "utf8");
+vm.runInContext(coverageScript.slice(0, coverageScript.indexOf('  document.getElementById("analyticsRefresh")')) +
+  '  Object.assign(globalThis, {calendarCoverage, renderCalendarCoverage}); })();', context);
+
 const now = new Date("2026-11-17T14:00:00Z");
 const event = (eventId, fields = {}) => ({
   eventId,
@@ -136,7 +140,8 @@ test("coverage includes empty dates and counts saved website events by their loc
     event("REMOVED", { removedFromSheet: true }),
     event("LATER", { start: "2026-12-15T21:00:00-05:00" })
   ];
-  const { coverage } = context.dashboardEventViews(events, new Map(), overnight);
+  assert.equal("coverage" in context.dashboardEventViews(events, new Map(), overnight), false);
+  const coverage = context.calendarCoverage(events.map(row => ({...row, title: row.publicTitle})), overnight);
   assert.equal(coverage.size, 28);
   assert.deepEqual(ids(coverage, "2026-11-17"), ["TONIGHT"]);
   assert.deepEqual(ids(coverage, "2026-11-18"), ["AFTER-MIDNIGHT"]);
@@ -173,14 +178,18 @@ test("coverage dates stay in Sunday-first columns across week and month boundari
     ["2026-11-30", []],
     ["2026-12-01", []]
   ]);
-  context.renderCalendarCoverage(coverage, new Map());
+  context.renderCalendarCoverage(coverage);
   const rows = elements.get("coverageBody").children[0].children;
   assert.equal(rows.length, 2);
   assert.equal(rows[0].children[0].children.length, 0);
   assert.equal(rows[0].children[6].children[0].children[0].dateTime, "2026-11-28");
   assert.equal(rows[1].children[0].children[0].children[0].dateTime, "2026-11-29");
   assert.equal(rows[1].children[2].children[0].children[0].dateTime, "2026-12-01");
-  const html = readFileSync(new URL("../admin/index.html", import.meta.url), "utf8");
+  assert.equal(rows[1].children[2].children[0].href, "/admin/?coverage=2026-12-01#events");
+  const home = readFileSync(new URL("../admin/index.html", import.meta.url), "utf8");
+  assert.doesNotMatch(home, /coverageBody|Calendar coverage/);
+  const html = readFileSync(new URL("../admin/analytics.html", import.meta.url), "utf8");
+  assert.match(html, /calendar-coverage\.js/);
   const table = html.slice(html.indexOf('<table class="coverage-table"'), html.indexOf('<tbody id="coverageBody"'));
   assert.deepEqual([...table.matchAll(/<th scope="col">(\w+)<\/th>/g)].map(match => match[1]),
     ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]);

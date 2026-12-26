@@ -505,9 +505,10 @@
         option.append(check, node('span', '', label));
         const values = node('div');
         const input = node(field.type === 'long' || ['Description', 'Lineup_Raw'].includes(key) ? 'textarea' : 'input');
-        input.value = draft.values[key] || '';
         input.maxLength = field.maxLength || 40000;
         if (['date', 'time', 'url'].includes(field.type)) input.type = field.type;
+        if (field.type === 'time') QDPEventTime.set(input, draft.values[key]);
+        else input.value = draft.values[key] || '';
         input.setAttribute('aria-label', label + ' proposal');
         if (key === 'Description') input.placeholder = 'Leave this blank to request a draft.';
         function syncInput() {
@@ -528,9 +529,10 @@
           }
         });
         syncInput();
-        values.append(node('p', 'backfill-before', 'Current: ' + (field.value || '(blank)')), input);
+        const current = field.type === 'time' ? QDPEventTime.minute(field.value) : field.value;
+        values.append(node('p', 'backfill-before', 'Current: ' + (current || '(blank)')), input);
         row.append(option, values);
-        const normalize = value => field.type === 'time' ? String(value || '').replace(/^(\d{2}:\d{2})(?::00)?$/, '$1') : String(value || '').trim();
+        const normalize = value => field.type === 'time' ? QDPEventTime.minute(value) : String(value || '').trim();
         const proposed = draft.values[key] || '';
         const recommended = draft.selected.has(key) || (key === 'Description' && descriptionReady(item)) ||
           (Boolean(proposed.trim()) && normalize(proposed) !== normalize(field.value));

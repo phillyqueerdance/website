@@ -161,6 +161,15 @@ function save(ui, {decision, notify = false} = {}) {
   operation.then(finish, finish);
   return operation;
 }
+function saveOnChange(ui) {
+  // A blur can fire change while focus is briefly on the document body.
+  // Let the following click save the edit and decision together.
+  const focus = document.activeElement;
+  if (focus && (focus === document.body || ui.article.contains(focus))) {
+    clearTimeout(ui.editTimer);
+    ui.editTimer = setTimeout(() => save(ui).catch(() => {}), 300);
+  } else save(ui).catch(() => {});
+}
 function field(ui, definition) {
   const label = node('label', definition.label, 'field' + (definition.wide ? ' apify-wide' : ''));
   const input = node(definition.type === 'textarea' ? 'textarea' : definition.type === 'yes-no' ? 'select' : 'input');
@@ -168,15 +177,13 @@ function field(ui, definition) {
     const option = node('option', value || 'Unspecified'); option.value = value; input.append(option);
   }
   else if (input.tagName === 'INPUT') input.type = ['date','time'].includes(definition.type) ? definition.type : 'text';
-  if (input.type === 'time') input.step = 1;
-  input.value = ui.item.fields[definition.name] || '';
+  const value = ui.item.fields[definition.name] || '';
+  if (input.type === 'time') QDPEventTime.set(input, value);
+  else input.value = value;
   input.setAttribute('aria-label', definition.label + ' · ' + title(ui.item));
   if (ui.item.fields[definition.name] && !input.value) { input.type = 'text'; input.value = ui.item.fields[definition.name]; }
   input.addEventListener('input', () => { ui.edits.fields[definition.name] = ui.item.fields[definition.name] = input.value; markDirty(ui); });
-  input.addEventListener('change', () => {
-    if(ui.editor.contains?.(document.activeElement)) {clearTimeout(ui.editTimer);ui.editTimer=setTimeout(()=>save(ui).catch(()=>{}),300);}
-    else save(ui).catch(()=>{});
-  });
+  input.addEventListener('change', () => saveOnChange(ui));
   label.append(input);
   return label;
 }
@@ -190,12 +197,6 @@ function timeLabel(value) {
   try { return new Intl.DateTimeFormat('en-US', {weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit', timeZone:'America/New_York', timeZoneName:'short'}).format(new Date(value)); }
   catch { return value; }
 }
-function localTime(value) {
-  if (!value || !/(?:Z|[+-]\d{2}:?\d{2})$/.test(value)) return value;
-  const parts = new Intl.DateTimeFormat('en-CA', {timeZone:'America/New_York', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23'}).formatToParts(new Date(value));
-  const read = key => parts.find(part => part.type === key)?.value;
-  return `${read('year')}-${read('month')}-${read('day')}T${read('hour')}:${read('minute')}:${read('second')}`;
-}
 function flyer(url, label) {
   const figure = node('figure', '', 'discovery-flyer');
   const image = node('img'); image.alt = label; image.loading = 'lazy'; image.referrerPolicy = 'no-referrer';
@@ -205,14 +206,27 @@ function flyer(url, label) {
   figure.append(image, caption);
   return figure;
 }
+function correctionFlyers(ui) {
+  const current = ui.current?.fields?.flyer;
+  const proposed = ui.item.changes.flyer ?? (ui.item.fields.Flyer_URL || ui.item.fields.RawFlyerURL);
+  ui.flyers.replaceChildren();
+  function addPreview(url, label) {
+    const preview = flyer(url, label);
+    const heading = link(label, url, 'discovery-listing-link') || node('span', label);
+    ui.flyers.append(heading, preview);
+  }
+  if (current) addPreview(current, 'Current QDP flyer');
+  if (proposed && proposed !== current) addPreview(proposed, 'Suggested flyer');
+  ui.flyers.hidden = !current && !proposed;
+}
 function renderCurrent(ui) {
+  correctionFlyers(ui);
   if (ui.renderOtherFields) ui.renderOtherFields();
   for (const [key, element] of ui.currentCells) {
     const value = ui.current?.fields?.[key];
     element.replaceChildren();
     if (key === 'flyer' && value) {
-      element.append(flyer(value, 'Current QDP flyer'));
-      const url = link(value, value, 'discovery-url'); if (url) element.append(url);
+      element.append(link(value, value, 'discovery-url') || node('p', value));
     } else element.append(node('p', key === 'start' || key === 'end' ? timeLabel(value) : value || 'Not listed'));
   }
   comparisonNote(ui);
@@ -224,6 +238,8 @@ function loadComparisons(force = false) {
   const generation = viewGeneration;
   for (const ui of targets) {
     ui.comparing = true;
+    ui.current = null;
+    correctionFlyers(ui);
     message(ui.comparisonStatus, 'Loading the current QDP listing…', 'busy');
     for (const element of ui.currentCells.values()) message(element, 'Loading current listing…', 'busy');
   }
@@ -300,25 +316,29 @@ function correctionEditor(ui) {
     input.setAttribute('aria-label', 'Proposed ' + label + ' · ' + title(item));
     input.maxLength = definition.maxLength || 50000;
     if (key === 'start' || key === 'end') {
-      input.type = 'datetime-local'; input.step = 1;
-      input.value = localTime(value);
+      input.type = 'datetime-local';
+      QDPEventTime.set(input, value);
     } else {
       if (key === 'flyer' || definition.type === 'url') input.type = 'url';
       else if (['date','time'].includes(definition.type)) input.type = definition.type;
-      input.value = value || '';
+      if (input.type === 'time') QDPEventTime.set(input, value);
+      else input.value = value || '';
     }
-    if (key === 'flyer' && value) proposed.append(flyer(value, 'Recommended flyer'));
     proposed.append(input);
     checkbox.addEventListener('change', () => {
       if (checkbox.checked && !Object.hasOwn(item.changes,key)) ui.edits.changes[key] = item.changes[key] = input.value;
       item.selectedFields = checkbox.checked ? [...new Set([...item.selectedFields, key])] : item.selectedFields.filter(field => field !== key);
       markDirty(ui); save(ui, {notify:true}).catch(() => {});
     });
-    input.addEventListener('input', () => { ui.edits.changes[key] = item.changes[key] = input.value; markDirty(ui); });
-    input.addEventListener('change', () => {
-    if(ui.editor.contains?.(document.activeElement)) {clearTimeout(ui.editTimer);ui.editTimer=setTimeout(()=>save(ui).catch(()=>{}),300);}
-    else save(ui).catch(()=>{});
-  });
+    input.addEventListener('input', () => {
+      ui.edits.changes[key] = item.changes[key] = input.value;
+      if (key === 'flyer') {
+        clearTimeout(ui.flyerTimer);
+        ui.flyerTimer = setTimeout(() => correctionFlyers(ui), 300);
+      }
+      markDirty(ui);
+    });
+    input.addEventListener('change', () => saveOnChange(ui));
     columns.append(current, proposed); row.append(heading, columns); parent.append(row);
   }
   for (const key of recommended) if (Object.hasOwn(item.changes,key)) appendChange(key,item.changes[key],editor,{},true);
@@ -327,7 +347,11 @@ function correctionEditor(ui) {
     for (const definition of ui.current?.editableFields || []) {
       const key = definition.key;
       if (recommended.has(key)) continue;
-      if (inputs.has(key) && !Object.hasOwn(item.changes,key)) inputs.get(key).value = ['start','end'].includes(key) ? localTime(ui.current.fields[key]) : ui.current.fields[key] || '';
+      if (inputs.has(key) && !Object.hasOwn(item.changes,key)) {
+        const input = inputs.get(key);
+        if (['time','datetime-local'].includes(input.type)) QDPEventTime.set(input, ui.current.fields[key]);
+        else input.value = ui.current.fields[key] || '';
+      }
       appendChange(key,Object.hasOwn(item.changes,key) ? item.changes[key] : ui.current.fields[key],otherFields,definition);
     }
   };
@@ -357,7 +381,8 @@ function showSourceDifferences(ui) {
   for(const [group,values] of groups) for(const [key,value] of Object.entries(values)) {
     const row=node('div'), restore=node('button','Use source value','discovery-button');
     restore.type='button';
-    row.append(node('strong',fieldLabels[key]||key),node('p','Saved: '+(ui.item[group][key]||'(blank)')),node('p','Source: '+(value||'(blank)')),restore);
+    const display = raw => (['start','end','StartTime','EndTime'].includes(key) ? QDPEventTime.minute(raw) : raw) || '(blank)';
+    row.append(node('strong',fieldLabels[key]||key),node('p','Saved: '+display(ui.item[group][key])),node('p','Source: '+display(value)),restore);
     restore.addEventListener('click',async()=>{
       (ui.restoreSource ||= {})[group]=[...new Set([...(ui.restoreSource?.[group]||[]),key])];
       delete ui.edits[group][key];
@@ -370,6 +395,23 @@ function showSourceDifferences(ui) {
     });
     ui.differences.append(row);
   }
+}
+function decisionButtons(ui) {
+  const choices = node('fieldset', '', 'apify-decisions');
+  choices.append(node('legend', 'Review decision'));
+  for (const decision of ['INCLUDE','WAIT','EXCLUDE']) {
+    const button = node('button', decision[0] + decision.slice(1).toLowerCase(), 'apify-decision');
+    button.type = 'button'; button.dataset.decision = decision;
+    button.setAttribute('aria-pressed', String(ui.item.decision === decision));
+    button.addEventListener('click', async () => {
+      const label = button.textContent; button.textContent = 'Saving…'; button.setAttribute('aria-busy', 'true');
+      try { await save(ui, {decision, notify:true}); }
+      catch { /* The card and persistent notice retain the exact error. */ }
+      finally { button.textContent = label; button.setAttribute('aria-busy', 'false'); controls(); }
+    });
+    choices.append(button); ui.decisions.push(button);
+  }
+  return choices;
 }
 function card(item) {
   const article = node('article', '', 'apify-card'); article.dataset.kind = item.kind; article.dataset.id = item.id;
@@ -384,21 +426,8 @@ function card(item) {
   const ui = {item, article, meta, edits:{fields:{},changes:{}}, savedDecision:item.decision, current:null, currentCells:new Map(), decisions:[], comparing:false};
   ui.message = node('p', locked(item) ? 'Saved to QDP' : decisionLabels[item.decision] || 'Choose a review decision', 'discovery-save-status');
   ui.message.setAttribute('role', 'status'); ui.message.setAttribute('aria-live', 'polite');
-  const bar = node('div', '', 'discovery-decision-bar'), choices = node('fieldset', '', 'apify-decisions');
-  choices.append(node('legend', 'Review decision'));
-  for (const decision of ['INCLUDE','WAIT','EXCLUDE']) {
-    const button = node('button', decision[0] + decision.slice(1).toLowerCase(), 'apify-decision');
-    button.type = 'button'; button.dataset.decision = decision;
-    button.setAttribute('aria-pressed', String(item.decision === decision));
-    button.addEventListener('click', async () => {
-      const label = button.textContent; button.textContent = 'Saving…'; button.setAttribute('aria-busy', 'true');
-      try { await save(ui, {decision, notify:true}); }
-      catch { /* The card and persistent notice retain the exact error. */ }
-      finally { button.textContent = label; button.setAttribute('aria-busy', 'false'); controls(); }
-    });
-    choices.append(button); ui.decisions.push(button);
-  }
-  bar.append(choices, ui.message); article.append(bar);
+  const bar = node('div', '', 'discovery-decision-bar');
+  bar.append(decisionButtons(ui), ui.message); article.append(bar);
   ui.error = node('p', item.error || '', 'discovery-notice discovery-error'); ui.error.hidden = !item.error;
   article.append(ui.error);
   const layout = node('div', '', 'apify-review-layout'), media = node('div', '', 'apify-media');
@@ -406,6 +435,10 @@ function card(item) {
   if (image && item.kind === 'event') media.append(flyer(image, title(item) + ' flyer'));
   const source = item.sourceUrl || item.fields.Instagram_URL || item.fields.Event_URL;
   const sourceBox = link(source, source, 'discovery-url'); if (sourceBox) media.append(sourceBox);
+  if (item.kind === 'correction') {
+    ui.flyers = node('div', '', 'discovery-flyers');
+    media.append(ui.flyers);
+  }
   const listing = item.listingUrl || (item.kind === 'correction' && item.eventId ? location.origin + '/?event=' + encodeURIComponent(item.eventId) : '');
   const publicLink = link('QDP listing', listing); if (publicLink) media.append(publicLink);
   if (item.result?.eventId) { const edit = link('Edit accepted event', location.origin + '/admin/?editEvent=' + encodeURIComponent(item.result.eventId) + '#events'); if (edit) media.append(edit); }
@@ -421,6 +454,9 @@ function card(item) {
   });
   const saveRow = node('div', '', 'discovery-save-row'); saveRow.append(ui.save, node('span', 'Edits also save when you leave a field.', 'discovery-save-hint'));
   ui.editor.append(saveRow); layout.append(media, ui.editor); article.append(layout);
+  const bottom = node('div', '', 'discovery-decision-bar discovery-decision-bottom');
+  bottom.append(decisionButtons(ui));
+  article.append(bottom);
   cards.set(item.id, ui);
   return article;
 }

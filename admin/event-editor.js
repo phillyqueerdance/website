@@ -69,11 +69,18 @@
           input.maxLength = field.maxLength;
           if (field.type === 'long') input.rows = 12;
           else if (field.type === 'date' && (!field.value || /^\d{4}-\d{2}-\d{2}$/.test(field.value))) input.type = 'date';
-          else if (field.type === 'time' && (!field.value || /^\d{2}:\d{2}(?::\d{2})?$/.test(field.value))) { input.type = 'time'; input.step = '1'; }
+          else if (field.type === 'time' && (!field.value || /^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(field.value))) input.type = 'time';
           else if (field.type === 'url') input.type = 'url';
         }
-        input.value = field.value; input.disabled = field.readOnly;
-        read = () => input.value;
+        input.disabled = field.readOnly;
+        if (input.type === 'time') {
+          QDPEventTime.set(input, field.value);
+          const original = input.value;
+          read = () => input.value === original ? field.value : input.value;
+        } else {
+          input.value = field.value;
+          read = () => input.value;
+        }
       }
       label.append(input);
       if (field.readOnly) label.append(node('small', 'field-help', 'Calculated automatically.'));

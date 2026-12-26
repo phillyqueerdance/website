@@ -17,7 +17,7 @@
   <link rel="icon" type="image/png" href="/favicon.png">
   <link rel="apple-touch-icon" href="/favicon.png">
   <link rel="stylesheet" href="/poster-theme.css?v=20260926-01">
-  <link rel="stylesheet" href="/admin/admin.css?v=20261117-admin-locations">
+  <link rel="stylesheet" href="/admin/admin.css?v=20261226-pages">
   <link rel="stylesheet" href="/admin/post-generator.css?v=20261020-queer-filter-1">
   <link rel="stylesheet" href="/admin/analytics.css?v=20261120-free-analytics-1">
 </head>
@@ -92,36 +92,6 @@
             </section>
           </div>
         </details>
-
-        <section class="calendar-coverage" aria-labelledby="coverageHeading">
-          <div class="section-heading coverage-heading">
-            <h3 id="coverageHeading">Calendar coverage</h3>
-            <p class="dashboard-note" id="coverageHelp">Published events · next 4 weeks</p>
-          </div>
-          <table class="coverage-table" aria-labelledby="coverageHeading" aria-describedby="coverageHelp">
-            <thead>
-              <tr>
-                <th scope="col">Sun</th>
-                <th scope="col">Mon</th>
-                <th scope="col">Tue</th>
-                <th scope="col">Wed</th>
-                <th scope="col">Thu</th>
-                <th scope="col">Fri</th>
-                <th scope="col">Sat</th>
-              </tr>
-            </thead>
-            <tbody id="coverageBody"></tbody>
-          </table>
-          <div class="coverage-key" aria-hidden="true">
-            <span>Fewer events</span>
-            <span class="coverage-swatch" data-level="0"></span>
-            <span class="coverage-swatch" data-level="1"></span>
-            <span class="coverage-swatch" data-level="2"></span>
-            <span class="coverage-swatch" data-level="3"></span>
-            <span class="coverage-swatch" data-level="4"></span>
-            <span>More events</span>
-          </div>
-        </section>
       </div>
     </section>
 
@@ -310,6 +280,8 @@
 
       <div id="eventList" class="event-list" hidden></div>
 
+      <div id="pageStatus" class="dashboard-note" role="status" hidden></div>
+      <button id="loadMoreEvents" class="admin-page-link" type="button" aria-controls="eventList" hidden>Load more events</button>
       <div id="emptyState" class="state-message" hidden>
         No events match this view.
       </div>
@@ -463,7 +435,7 @@
   <script src="/live-calendar.js?v=20261019-calendar-cutoff-1"></script>
   <script src="/admin/profile-editor.js?v=20261117-neighborhoods"></script>
   <script src="/admin/integrity.js?v=20261117-admin-locations"></script>
-  <script src="/admin/admin.js?v=20261119-direct-sync"></script>
+  <script src="/admin/admin.js?v=20261226-pages"></script>
   <script src="/admin/post-generator.js?v=20261119-final-pages"></script>
   <script src="/admin/analytics-summary.js?v=20261203-01"></script>
 </body>

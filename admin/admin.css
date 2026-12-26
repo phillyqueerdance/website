@@ -421,6 +421,7 @@ select:focus-visible {
 
 .coverage-day {
   display: grid;
+  text-decoration: none;
   min-width: 0;
   width: 100%;
   min-height: 49px;
@@ -432,6 +433,11 @@ select:focus-visible {
   color: var(--text);
   line-height: 1.1;
   text-align: center;
+}
+
+.coverage-day:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 1px;
 }
 
 .coverage-day:hover {
@@ -606,6 +612,21 @@ select:focus-visible {
 .state-message {
   padding: 48px 16px;
   color: var(--muted);
+  text-align: center;
+}
+
+#loadMoreEvents {
+  display: flex;
+  margin: 16px auto 0;
+  align-items: center;
+}
+
+#loadMoreEvents[hidden],
+.event-list[hidden] {
+  display: none;
+}
+
+#pageStatus {
   text-align: center;
 }
 

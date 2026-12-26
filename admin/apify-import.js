@@ -104,9 +104,9 @@ function candidateField(field, candidate, onChange) {
     control.rows = field.name === "Description" ? 4 : 2;
   } else {
     control.type = field.type || "text";
-    if (field.type === "time") control.step = 1;
   }
-  control.value = value;
+  if (field.type === "time") QDPEventTime.set(control, value);
+  else control.value = value;
   if (value && !control.value) {
     // Leave unusual source values visible and editable instead of blanking them.
     if (control.tagName === "SELECT") {
@@ -448,19 +448,6 @@ function suggestedLineup(correction) {
   return correction["Suggested Lineup_Raw"] || /(?:^|\n)Proposed lineup:\s*([^\n]+)/i.exec(correction.Correction || "")?.[1] || "";
 }
 
-const philadelphiaDateTime = new Intl.DateTimeFormat("en-CA", {
-  year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit",
-  minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZone: "America/New_York"
-});
-
-function correctionDateTime(value) {
-  const date = new Date(value || "");
-  if (!Number.isFinite(+date)) return "";
-  const parts = Object.fromEntries(philadelphiaDateTime.formatToParts(date).map(part => [part.type, part.value]));
-  return [parts.year, parts.month, parts.day].join("-") + "T" +
-    [parts.hour, parts.minute, parts.second].join(":");
-}
-
 function correctionEditor(correction, eventId, live) {
   let edit = state.correctionEdits.get(correction);
   if (!edit) {
@@ -468,7 +455,7 @@ function correctionEditor(correction, eventId, live) {
     state.correctionEdits.set(correction, edit);
   }
 
-  const current = { start: correctionDateTime(live?.start), end: correctionDateTime(live?.end) };
+  const current = { start: QDPEventTime.minute(live?.start), end: QDPEventTime.minute(live?.end) };
   const suggested = suggestedCorrectionTimes(correction, current);
   const draft = {
     description: correction["Suggested Description"] || live?.description || "",
@@ -516,9 +503,13 @@ function correctionEditor(correction, eventId, live) {
       row.append(openLink("Open replacement flyer", draft.flyer));
     } else {
       const editor = element(field === "description" || field === "lineup" ? "textarea" : "input");
-      if (field === "description" || field === "lineup") editor.rows = 3;
-      else { editor.type = "datetime-local"; editor.step = 1; }
-      editor.value = draft[field];
+      if (field === "description" || field === "lineup") {
+        editor.rows = 3;
+        editor.value = draft[field];
+      } else {
+        editor.type = "datetime-local";
+        QDPEventTime.set(editor, draft[field]);
+      }
       editor.setAttribute("aria-label", "Proposed " + label.toLowerCase());
       editor.addEventListener("input", () => {
         draft[field] = editor.value;

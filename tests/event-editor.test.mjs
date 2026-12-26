@@ -22,7 +22,7 @@ function setup({failSave = false, failRead = false} = {}) {
   const field = (key, type, value, options = {}) => ({key, label: key, type, value, group: 'Event', maxLength: 50000, readOnly: false, ...options});
   const event = {eventId: 'ONE', sheet: 'Archive 2025', revision: 'r1', title: 'Archived night', fields: [
     field('Title', 'text', 'Archived night'), field('Description', 'long', 'Full description\n\n' + 'Unabridged detail. '.repeat(100)),
-    field('Start date', 'date', '2025-04-01'), field('Artists', 'artist', 'OLD, UNKNOWN'), field('Venue', 'venue', 'ROOM'),
+    field('Start date', 'date', '2025-04-01'), field('Start time', 'time', '21:07:39'), field('Artists', 'artist', 'OLD, UNKNOWN'), field('Venue', 'venue', 'ROOM'),
     field('Location', 'text', 'Existing location', {manualLocation: true}), field('Public title', 'text', 'Calculated title', {readOnly: true})
   ]};
   const references = {artist: [{id: 'OLD', name: 'Existing artist'}, {id: 'NEW', name: 'New artist'}],
@@ -44,6 +44,7 @@ function setup({failSave = false, failRead = false} = {}) {
       }
     }
   }});
+  vm.runInContext(readFileSync(new URL('../admin/event-time.js', import.meta.url), 'utf8'), context);
   vm.runInContext(script, context);
   const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
   const walk = root => root.children.flatMap(child => [child, ...walk(child)]);
@@ -59,6 +60,8 @@ test('event editor loads the exact archive source and complete description, with
   assert.deepEqual(h.requests[0], {action: 'admin.archive.event.read', body: {eventId: 'ONE', sheet: 'Archive 2025'}});
   assert.equal(h.input('Description').value, 'Full description\n\n' + 'Unabridged detail. '.repeat(100));
   assert.equal(h.el.get('eventSave').disabled, true);
+  assert.equal(h.input('Start time').value, '21:07');
+  assert.equal(h.input('Start time').step, '60');
   assert.equal(h.input('Public title').disabled, true);
   assert.equal(h.input('Location').disabled, true);
 });

@@ -1,5 +1,5 @@
 const ADMIN_API_URL = "/admin/api";
-const COVERAGE_DAYS = 28;
+const EVENT_BATCH = 15;
 const EVENT_LOCATION_FIELDS = ["location", "address", "neighborhood"];
 const DUPLICATE_START_WINDOW_MS = 3 * 60 * 60 * 1000;
 
@@ -9,25 +9,14 @@ const phillyDateFormatter = new Intl.DateTimeFormat("en-CA", {
   month: "2-digit",
   day: "2-digit"
 });
-const coverageDateFormatter = new Intl.DateTimeFormat("en-US", {
-  timeZone: "UTC",
-  month: "short",
-  day: "numeric"
-});
-const coverageLabelFormatter = new Intl.DateTimeFormat("en-US", {
-  timeZone: "UTC",
-  weekday: "long",
-  month: "long",
-  day: "numeric"
-});
-
 const elements = {
   refreshButton: document.getElementById("refreshButton"),
   dashboardState: document.getElementById("dashboardState"),
   dashboardContent: document.getElementById("dashboardContent"),
   reviewButtons: document.querySelectorAll(".review-row"),
   flyerCoverage: document.getElementById("flyerCoverage"),
-  coverageBody: document.getElementById("coverageBody"),
+  loadMore: document.getElementById("loadMoreEvents"),
+  pageStatus: document.getElementById("pageStatus"),
   coverageDateOption: document.getElementById("coverageDateOption"),
   integrityEventOption: document.getElementById("integrityEventOption"),
   eventsPanel: document.getElementById("events"),
@@ -63,6 +52,14 @@ const elements = {
 
 const state = {
   events: [],
+  snapshot: "",
+  weekEnd: "",
+  viewKey: "",
+  limit: 0,
+  pageGeneration: 0,
+  pageBusy: false,
+  pageFailed: false,
+  searchMatches: null,
   status: null,
   artists: [],
   venues: [],
@@ -180,23 +177,6 @@ function findPossibleDuplicates(events, today, now) {
   return events.filter(event => duplicateIds.has(event.eventId));
 }
 
-function calendarCoverage(events, now) {
-  const calendar = window.QDPLiveCalendar;
-  const date = new Date(`${calendar.dayKey(now)}T00:00:00Z`);
-  const coverage = new Map();
-  for (let index = 0; index < COVERAGE_DAYS; index++) {
-    coverage.set(date.toISOString().slice(0, 10), []);
-    date.setUTCDate(date.getUTCDate() + 1);
-  }
-
-  for (const event of events) {
-    if (!hasWebsiteListing(event)) continue;
-    const listings = coverage.get(phillyDateKey(event.start));
-    if (listings && calendar.isVisible(event, now.getTime())) listings.push(event);
-  }
-  return coverage;
-}
-
 function dashboardEventViews(events, feedFlyers, now = new Date()) {
   const active = events.filter(event => !event.removedFromSheet);
   const integrityEvents = active.filter(event => !/^\(DELETED ENTRY\)/i.test(event.publicTitle || event.title));
@@ -205,7 +185,9 @@ function dashboardEventViews(events, feedFlyers, now = new Date()) {
   const missingFlyers = [];
   let unknownFlyers = 0;
   for (const event of integrityEvents) {
-    if (!Object.hasOwn(event, "flyerUrl") && !feedFlyers.has(event.eventId)) {
+    if (event.deferred && event.hasFlyer !== undefined) {
+      if (!event.hasFlyer) missingFlyers.push(event);
+    } else if (!Object.hasOwn(event, "flyerUrl") && !feedFlyers.has(event.eventId)) {
       unknownFlyers++;
     } else if (!eventFlyerUrl(event, feedFlyers)) {
       missingFlyers.push(event);
@@ -218,10 +200,9 @@ function dashboardEventViews(events, feedFlyers, now = new Date()) {
       ["hidden-upcoming", upcoming.filter(event => !event.publishToWeb)],
       ["missing-flyer", missingFlyers],
       ["missing-venue", upcoming.filter(event => !event.venueId?.trim())],
-      ["missing-description", integrityEvents.filter(event => !event.description?.trim())],
+      ["missing-description", integrityEvents.filter(event => event.deferred ? !event.hasDescription : !event.description?.trim())],
       ["possible-duplicate", findPossibleDuplicates(integrityEvents, today, now)]
     ]),
-    coverage: calendarCoverage(active, now),
     integrityEvents,
     unknownFlyers
   };
@@ -624,10 +605,19 @@ function visibleEvents() {
 
   const filter = elements.filterSelect.value;
   const events = state.dashboardViews.get(filter) || state.events;
+  const now = new Date();
+  const today = phillyDateKey(now);
+  const coverageDay = filter.startsWith("coverage:") ? filter.slice(9) : "";
 
   return events.filter(event => {
     if (filter === "integrity-event") return event.eventId === state.integrityEventId;
-    const draft = draftFor(event);
+    if (filter === "upcoming" && !isUpcoming(event, today)) return false;
+    if (coverageDay && (event.removedFromSheet || !hasWebsiteListing(event) ||
+        phillyDateKey(event.start) !== coverageDay || !window.QDPLiveCalendar.isVisible(event, +now))) return false;
+    const draft = state.drafts.get(event.eventId) || event;
+    if (filter === "published" && !draft.publishToWeb) return false;
+    if (filter === "hidden" && draft.publishToWeb) return false;
+    if (!search || (event.deferred && state.searchMatches?.ids.has(event.eventId))) return true;
     const venue = state.venueById.get(draft.venueId);
     const artistText = draft.artistIds
       .map(id => {
@@ -636,39 +626,16 @@ function visibleEvents() {
       })
       .join(" ");
 
-    const matchesSearch =
-      !search ||
-      [
-        draft.publicTitle,
-        draft.description,
-        venue ? venue.name : event.venueName,
-        draft.venueId,
-        artistText,
-        draft.location,
-        draft.address,
-        draft.neighborhood
-      ]
-        .join(" ")
-        .toLowerCase()
-        .includes(search);
-
-    if (!matchesSearch) {
-      return false;
-    }
-
-    if (filter === "upcoming") {
-      return isUpcoming(event);
-    }
-
-    if (filter === "published") {
-      return draft.publishToWeb;
-    }
-
-    if (filter === "hidden") {
-      return !draft.publishToWeb;
-    }
-
-    return true;
+    return [
+      draft.publicTitle,
+      draft.description,
+      venue ? venue.name : event.venueName,
+      draft.venueId,
+      artistText,
+      draft.location,
+      draft.address,
+      draft.neighborhood
+    ].join(" ").toLowerCase().includes(search);
   }).sort(compareVisibleEvents);
 }
 
@@ -868,7 +835,7 @@ function renderEventFlyer(card, event) {
 
 async function refreshFeedFlyers() {
   const request = ++state.flyerRequest;
-  if (!state.events.some(event => !Object.hasOwn(event, "flyerUrl"))) return;
+  if (!state.events.some(event => !Object.hasOwn(event, "flyerUrl") && event.hasFlyer === undefined)) return;
   try {
     const response = await fetch("/admin/post-data");
     if (!response.ok) return;
@@ -1163,10 +1130,97 @@ function renderEvent(event, venueOptions) {
   return card;
 }
 
-function renderEvents() {
+function initialEventLimit(events, search) {
+  if (search || elements.filterSelect.value !== "upcoming" || elements.sortSelect.value !== "start") {
+    return EVENT_BATCH;
+  }
+  // Seven Philadelphia calendar dates, including today and any overnight carryovers.
+  const end = new Date(phillyDateKey(new Date()) + "T00:00:00Z");
+  end.setUTCDate(end.getUTCDate() + 7);
+  const before = state.weekEnd || end.toISOString().slice(0, 10);
+  return events.filter(event => phillyDateKey(event.start) < before).length;
+}
+
+async function renderEvents() {
   window.clearTimeout(state.searchTimer);
   state.searchTimer = null;
-  const events = visibleEvents();
+  const generation = ++state.pageGeneration;
+  const search = elements.searchInput.value.trim().toLowerCase();
+  const view = JSON.stringify([elements.filterSelect.value, elements.sortSelect.value, search, state.integrityEventId]);
+  const changed = state.viewKey !== view;
+  state.pageBusy = true;
+  state.pageFailed = false;
+  elements.loadMore.disabled = true;
+  elements.pageStatus.hidden = true;
+  if (changed) {
+    state.viewKey = view;
+    state.limit = EVENT_BATCH;
+    elements.eventList.hidden = elements.emptyState.hidden = elements.loadMore.hidden = true;
+    elements.eventCount.textContent = "";
+    elements.loadingState.textContent = "Loading events…";
+    elements.loadingState.hidden = false;
+  }
+  const readPage = params => adminRequest("admin.events", {
+    snapshot: state.snapshot, referencesVersion: state.referencesVersion, ...params
+  });
+  try {
+    // Search unloaded descriptions and manual addresses without sending them all to the browser.
+    if (search && state.searchMatches?.query !== search && state.events.some(event => event.deferred)) {
+      const result = await readPage({ search });
+      if (generation !== state.pageGeneration) return;
+      state.snapshot = result.snapshot;
+      state.searchMatches = { query: search, ids: new Set(result.matches) };
+    }
+    let matches = visibleEvents();
+    if (changed) state.limit = initialEventLimit(matches, search);
+    let events = matches.slice(0, state.limit);
+    while (events.some(event => event.deferred)) {
+      const ids = events.filter(event => event.deferred).slice(0, EVENT_BATCH).map(event => event.eventId);
+      elements.loadMore.textContent = "Loading events…";
+      const result = await readPage({ ids });
+      if (generation !== state.pageGeneration) return;
+      const rows = new Map(result.events.map(event => [event.eventId, event]));
+      if (ids.some(id => !rows.has(id) || rows.get(id).deferred)) {
+        throw new Error("The event list changed. Refresh Admin to load the latest events.");
+      }
+      state.snapshot = result.snapshot;
+      state.events = state.events.map(event => event.deferred && rows.has(event.eventId) ? rows.get(event.eventId) : event);
+      renderDashboard();
+      matches = visibleEvents();
+      events = matches.slice(0, state.limit);
+    }
+    paintEvents(events);
+    const remaining = matches.length - events.length;
+    elements.eventCount.textContent = events.length + " of " + matches.length;
+    elements.loadMore.hidden = !remaining;
+    if (remaining) {
+      const count = Math.min(EVENT_BATCH, remaining);
+      elements.loadMore.textContent = "Load " + count + " more event" + (count === 1 ? "" : "s");
+    }
+    elements.emptyState.textContent = remaining ? "No events in the next seven days." : "No events match this view.";
+  } catch (error) {
+    if (generation !== state.pageGeneration) return;
+    state.pageFailed = true;
+    elements.loadingState.hidden = true;
+    elements.pageStatus.textContent = error.message;
+    elements.pageStatus.hidden = false;
+    elements.loadMore.textContent = "Retry loading events";
+    elements.loadMore.hidden = false;
+  } finally {
+    if (generation === state.pageGeneration) {
+      state.pageBusy = false;
+      elements.loadMore.disabled = state.busy;
+    }
+  }
+}
+
+function loadNextEvents() {
+  if (state.busy || state.pageBusy || elements.loadMore.hidden || state.searchTimer !== null) return;
+  if (!state.pageFailed) state.limit += EVENT_BATCH;
+  return renderEvents();
+}
+
+function paintEvents(events) {
   const currentIds = new Set(state.events.map(event => event.eventId));
   state.cards.forEach((entry, id) => {
     if (!currentIds.has(id)) state.cards.delete(id);
@@ -1210,62 +1264,11 @@ function renderEvents() {
   elements.loadingState.hidden = true;
   elements.eventList.hidden = events.length === 0;
   elements.emptyState.hidden = events.length !== 0;
-  elements.eventCount.textContent =
-    `${events.length} of ${state.events.length}`;
-}
-
-function renderCalendarCoverage(coverage, views) {
-  const dates = [...coverage.keys()];
-  const firstDate = new Date(`${dates[0]}T00:00:00Z`);
-  const weekdayOffset = firstDate.getUTCDay();
-  const rows = document.createDocumentFragment();
-
-  for (let index = -weekdayOffset; index < dates.length; index += 7) {
-    const row = document.createElement("tr");
-    for (let column = 0; column < 7; column++) {
-      const cell = document.createElement("td");
-      row.append(cell);
-
-      const day = dates[index + column];
-      if (!day) continue;
-      const date = new Date(`${day}T00:00:00Z`);
-      const listings = coverage.get(day);
-      const filter = `coverage:${day}`;
-      views.set(filter, listings);
-
-      const button = document.createElement("button");
-      button.className = "coverage-day";
-      button.type = "button";
-      button.disabled = state.busy;
-      button.dataset.eventView = filter;
-      button.dataset.coverageDate = coverageLabelFormatter.format(date);
-      button.dataset.level = Math.min(listings.length, 4);
-      button.setAttribute("aria-label",
-        `${button.dataset.coverageDate}, ${listings.length} published ${listings.length === 1 ? "event" : "events"}`);
-      const label = document.createElement("time");
-      label.dateTime = day;
-      label.textContent = coverageDateFormatter.format(date);
-      const count = document.createElement("strong");
-      count.textContent = listings.length;
-      button.append(label, count);
-      cell.append(button);
-    }
-    rows.append(row);
-  }
-
-  elements.coverageBody.replaceChildren(rows);
-  const selectedDate = elements.coverageDateOption.value;
-  if (selectedDate && !views.has(selectedDate)) {
-    if (elements.filterSelect.value === selectedDate) elements.filterSelect.value = "upcoming";
-    elements.coverageDateOption.value = "";
-    elements.coverageDateOption.hidden = true;
-  }
 }
 
 function renderDashboard() {
-  const { views, coverage, integrityEvents, unknownFlyers } = dashboardEventViews(state.events, state.feedFlyers);
+  const { views, integrityEvents, unknownFlyers } = dashboardEventViews(state.events, state.feedFlyers);
   state.dashboardViews = views;
-  renderCalendarCoverage(coverage, views);
   for (const button of elements.reviewButtons) {
     const count = views.get(button.dataset.eventView).length;
     button.querySelector("strong").textContent = count;
@@ -1424,10 +1427,15 @@ function applyDashboard(result, { preserveDrafts = false } = {}) {
   }
   state.referencesVersion = result.referencesVersion || state.referencesVersion;
   state.capabilities = result.capabilities || {};
-  state.events = Array.isArray(result.events) ? result.events.map(event => {
+  state.snapshot = result.snapshot || "";
+  state.weekEnd = result.before || "";
+  state.searchMatches = null;
+  if (result.eventIndex) state.viewKey = "";
+  const records = [...(result.events || []), ...(result.eventIndex || [])];
+  state.events = records.map(event => {
     const before = previous.get(event.eventId);
     return before && JSON.stringify(before) === JSON.stringify(event) ? before : event;
-  }) : [];
+  });
   const currentIds = new Set(state.events.map(event => event.eventId));
   for (const id of state.cards.keys()) if (!currentIds.has(id)) state.cards.delete(id);
   edited.forEach((draft, id) => {
@@ -1447,7 +1455,7 @@ async function refreshDashboard({ discardDrafts = false, preserveDrafts = false,
   if (quiet) { state.refreshing = true; updateGlobalControls(); state.cards.forEach(({card,event}) => updateCardState(card,event)); }
   else setBusy(true);
   try {
-    const result = await adminRequest('admin.bootstrap', { referencesVersion: state.referencesVersion });
+    const result = await adminRequest('admin.bootstrap', { referencesVersion: state.referencesVersion, firstWeekOnly: !preserveDrafts });
     applyDashboard(result, { preserveDrafts });
     void refreshFeedFlyers();
     void window.QDPAdminIntegrity?.refresh();
@@ -1511,7 +1519,13 @@ elements.pushButton.addEventListener(
   () => runSync("push")
 );
 
-elements.dashboardContent.addEventListener("click", event => {
+elements.loadMore.addEventListener("click", loadNextEvents);
+window.addEventListener("scroll", () => {
+  if (!state.pageFailed && !elements.loadMore.hidden &&
+      elements.loadMore.getBoundingClientRect().top <= window.innerHeight) loadNextEvents();
+}, { passive: true });
+
+elements.dashboardContent.addEventListener("click", async event => {
   const link = event.target.closest("a[data-integrity-event-id]");
   if (link && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
     event.preventDefault();
@@ -1522,13 +1536,8 @@ elements.dashboardContent.addEventListener("click", event => {
   if (!button) return;
 
   elements.searchInput.value = "";
-  if (button.dataset.coverageDate) {
-    elements.coverageDateOption.value = button.dataset.eventView;
-    elements.coverageDateOption.textContent = `Website events · ${button.dataset.coverageDate}`;
-    elements.coverageDateOption.hidden = false;
-  }
   elements.filterSelect.value = button.dataset.eventView;
-  renderEvents();
+  await renderEvents();
 
   const card = state.cards.get(button.dataset.eventId)?.card;
   const target = card?.parentElement === elements.eventList ? card : elements.eventsPanel;
@@ -1536,7 +1545,7 @@ elements.dashboardContent.addEventListener("click", event => {
   target.scrollIntoView({ block: "start" });
 });
 
-function editIntegrityEvent(eventId) {
+async function editIntegrityEvent(eventId) {
   const event = state.events.find(item => item.eventId === eventId);
   if (!event) {
     showToast("That event is no longer in Events.", true);
@@ -1547,7 +1556,7 @@ function editIntegrityEvent(eventId) {
   elements.integrityEventOption.textContent = event.publicTitle || eventId;
   elements.searchInput.value = "";
   elements.filterSelect.value = "integrity-event";
-  renderEvents();
+  await renderEvents();
   const card = state.cards.get(eventId)?.card;
   const target = card?.parentElement === elements.eventList ? card : elements.eventsPanel;
   target.focus({ preventScroll: true });
@@ -1582,8 +1591,22 @@ window.addEventListener(
 refreshDashboard({
   discardDrafts: true
 }).then(() => {
-  const eventId = new URLSearchParams(window.location.search).get("editEvent");
-  if (eventId && state.dashboardViews.size) editIntegrityEvent(eventId);
+  if (!state.dashboardViews.size) return;
+  const params = new URLSearchParams(window.location.search);
+  const eventId = params.get("editEvent");
+  if (eventId) return editIntegrityEvent(eventId);
+  const day = params.get("coverage");
+  if (/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(Date.parse(day))) {
+    const label = new Date(day + "T00:00:00Z").toLocaleDateString("en-US", {
+      timeZone: "UTC", weekday: "long", month: "long", day: "numeric"
+    });
+    elements.coverageDateOption.value = "coverage:" + day;
+    elements.coverageDateOption.textContent = "Website events · " + label;
+    elements.coverageDateOption.hidden = false;
+    elements.filterSelect.value = elements.coverageDateOption.value;
+    void renderEvents();
+    elements.eventsPanel.scrollIntoView({ block: "start" });
+  }
 });
 
 
