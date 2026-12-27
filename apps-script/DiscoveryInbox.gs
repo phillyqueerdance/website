@@ -1,6 +1,6 @@
 /**
- * QDP Discovery Review v7.4.36. Uses ArchiveReview.gs for event fields.
- * Replace this file, keep Core.gs v7.4.31 or later, and update the EXISTING web-app
+ * QDP Discovery Review v7.5.0. Uses ArchiveReview.gs for event fields.
+ * Replace this file, install Core.gs, RecurringEvents.gs and Imports.gs v7.5.0, and update the EXISTING web-app
  * deployment. Uses the installed Imports.gs, scraper.gs and PublicData.gs.
  * No triggers, new permissions, or sync queue are installed by this file.
  */
@@ -19,7 +19,7 @@ function qdpInboxAdmin_(body) {
   if (body.action === 'admin.discovery.snapshot') return body.mode === 'listings' ? qdpInboxListings_(body.eventIds) : qdpInboxSnapshot_(body);
   if (body.action === 'admin.discovery.flyers') return qdpInboxFlyers_(body.items);
   if (body.action === 'admin.discovery.import') {
-    if (body.phase === 'capabilities') return {importVersion: 2, batchSize: 20, optionalFlyer: true, optionalDetails: true};
+    if (body.phase === 'capabilities') return {importVersion: 2, batchSize: 20, optionalFlyer: true, optionalDetails: true, series: typeof qrsReady_ === "function" && qrsReady_(qviEventTable_(false).headers)};
     return qdpInboxImport_(body.items, body.phase);
   }
   if (body.action === 'admin.discovery.publish') {
@@ -120,7 +120,8 @@ function qdpInboxEvent_(table, row, calendar, sheetTz) {
     start: time('start'), end: time('end'), flyer: qviS_(value('flyer'))};
   const id = qviS_(value('eventId')), calId = eventIdForApi_(qviS_(value('calId')));
   const live = calendar && calendar.get(calId);
-  return {eventId: id, title: qviS_(value('title')), venueId: qviS_(value('venue')), location: qviS_(value('location')),
+  return {eventId: id, seriesId:qviS_(row[table.headers.indexOf('SeriesID')]),flyerKind:qviS_(row[table.headers.indexOf('FlyerKind')]),
+    flyerScope:qviS_(row[table.headers.indexOf('FlyerScope')]), title: qviS_(value('title')), venueId: qviS_(value('venue')), location: qviS_(value('location')),
     sourceUrl: qviS_(value('url')), instagramUrl: qviS_(row[table.headers.indexOf('Instagram_URL')]),
     sourceKey: qviS_(value('sourceKey')), calendarId: calId, publishToWeb: qviYes_(value('publish')), fields,
     editableFields: [...definitions.values()],
@@ -155,7 +156,7 @@ function qdpInboxSnapshot_(body) {
   const events = table.rows.map(row => qdpInboxEvent_(table, row, calendar)).filter(event => event.eventId);
   const intake = ss_().getSheetByName('Apify Import');
   const staged = intake ? qviTable_(intake) : {rows: [], index: {}};
-  const snapshot = {inboxVersion: 1, discoveryVersion: '7.4.36', frameUploadVersion: 1, imageUploadVersion: 1, readAt: nowISO(), window: bounds, events,
+  const snapshot = {inboxVersion: 1, discoveryVersion: '7.5.0', frameUploadVersion: 1, imageUploadVersion: 1, readAt: nowISO(), window: bounds, events,
     calendar: [...calendar.values()].map(event => ({id: event.id, title: event.summary || '', location: event.location || '',
       start: event.start, end: event.end, updatedAt: event.updated, description: stripAllQdpMetadata_(event.description || '')})),
     legacyDecisions: qdpDiscoveryTable_(false).records,
@@ -252,6 +253,7 @@ function qdpInboxCell_(header, value, tz) {
 function qdpInboxFieldsRevision_(fields) {
   const keys = ['Title (internal)', 'StartDate', 'EndDate', 'StartTime', 'EndTime', 'Timezone', 'Description',
     'Location', 'Lineup_Raw', 'Event_URL', 'Instagram_URL', 'RawFlyerURL', 'VenueID', 'ArtistIDs (comma-separated)', 'PartyID', 'HostCollectiveIDs (comma-separated)', 'ExplicitQueer (Yes/No)'];
+  if(fields.SeriesPlan)keys.push('SeriesPlan');
   return qdpAdminRevision_(keys.map(key => String(fields[key] || '')));
 }
 
@@ -264,7 +266,8 @@ function qdpInboxReconcileCalendarDrafts_() {
     try {event = Calendar.Events.get(CONFIG.CALENDAR_ID, createId);}
     catch (error) {if (/\b404\b|\b410\b|not found|gone/i.test(String(error.message))) return;throw error;}
     qviOwnCalendarEvent_(event, {extendedProperties: {private: {qdpEventId: qviS_(read('eventId')), qdpSpreadsheet: ss_().getId()}}});
-    const row = original.slice();qviPut_(row, c, 'calId', event.id);qviPut_(row, c, 'calUpdated', '');
+    const row = original.slice();if(event.recurrence?.length)event=qrsRecover_(event,table,row);
+    qviPut_(row, c, 'calId', event.id);qviPut_(row, c, 'calUpdated', '');
     // Keep Publish_To_Web as saved; failed proposals still need confirmation.
     qviSetRow_(table.sheet, i + 2, row, original);
   });
@@ -317,15 +320,22 @@ function qdpInboxCalendarBatch_(table, plans, lookups) {
         party: read('party'), explicit: read('explicit'), flyer: read('flyer'), url: read('url'), location: read('location')}, table.sheet.getParent().getSpreadsheetTimeZone());
       qviValidateIds_(draft, lookups);
       if (!read('createId')) throw new Error('The saved Calendar retry identity is missing.');
-      target.body = qviCalendarBody_(draft, row, c, lookups, read('createId'));pending.push(target);
+      target.body = qviCalendarBody_(draft, row, c, lookups, read('createId'));
+      if(plan.item.fields.SeriesPlan)target.series=qrsStart_(table.headers,row,draft,target.body,JSON.parse(plan.item.fields.SeriesPlan),true,pending);
+      else if(pending.some(t=>t.series))qrsCheckBatch_({body:target.body,s:{first:draft.startDate},planText:'{"rule":"custom"}'},pending);
+      pending.push(target);
     } catch (error) {results.push({id: plan.item.id, eventId: plan.eventId, sheetSaved: true, error: error.message});}
   }
   const created = qdpInboxCreateCalendarBatch_(pending.map(target => target.body));
   pending.forEach((target, index) => {
     const result = created[index] || {error: 'Calendar did not confirm this event. Retry safely.'};
     if (result.error) {results.push({id: target.plan.item.id, eventId: target.plan.eventId, sheetSaved: true, error: result.error});return;}
+    if(target.series) {
+      try{result.event=qrsFirst_(result.event,target.series,target.row,table.headers);}
+      catch(error){results.push({id:target.plan.item.id,eventId:target.plan.eventId,sheetSaved:true,error:error.message});return;}
+    }
     qviPut_(target.row, c, 'calId', result.event.id);qviPut_(target.row, c, 'calUpdated', '');
-    qviPut_(target.row, c, 'description', target.body.description);qviPut_(target.row, c, 'edited', nowISO());
+    qviPut_(target.row, c, 'description', target.series?target.series.firstDescription:target.body.description);qviPut_(target.row, c, 'edited', nowISO());
     qviPut_(target.row, c, 'synced', result.recovered ? '' : nowISO());
     qviPut_(target.row, c, 'notes', result.recovered ? 'Recovered the Discovery Review Calendar creation.' : 'Created by Discovery Review.');
     qviPut_(target.row, c, 'publish', 'Yes');
@@ -389,13 +399,15 @@ function qdpInboxImport_(items, phase) {
     try {
       if (item.kind === 'event') {
         qdpInboxValidateEvent_(item.fields, ss_().getSpreadsheetTimeZone());
+        if(item.fields.SeriesPlan)qrsPlan_(item.fields.SeriesPlan,item.fields.StartDate,item.fields.Timezone||'America/New_York',item.fields.StartTime);
         item.savedFlyer = '';
         if (phase !== 'calendar' && (item.fields.RawFlyerURL || item.fields.Flyer_URL)) {
           try {item.savedFlyer = qdpInboxFlyer_(item.id, item.fields).url;}
           catch (error) {item.flyerWarning = 'Added without a flyer: ' + error.message;}
         }
       } else if (phase !== 'sheet' && item.changes && item.changes.flyer) {
-        item.savedFlyer = qdpInboxFlyer_(item.id, {'Title (internal)': item.eventId, RawFlyerURL: item.changes.flyer}).url;
+        const savedLink=item.fields?.Flyer_URL===item.changes.flyer&&/^https:\/\/drive\.google\.com\//i.test(item.changes.flyer);
+        item.savedFlyer = qdpInboxFlyer_(item.id, savedLink?{Flyer_URL:item.changes.flyer}:{'Title (internal)': item.eventId, RawFlyerURL: item.changes.flyer}).url;
       }
       prepared.push(item);
     } catch (error) { results.push({id: item.id, error: error.message}); }
@@ -420,7 +432,18 @@ function qdpInboxImport_(items, phase) {
     for (const item of prepared) {
       try {
         if (item.kind === 'correction') {
-          results.push(phase === 'sheet' ? {id: item.id, prepared: true, needsCalendar: true} : {id: item.id, needsCalendar: false, ...qdpInboxCorrect_(item, table)});continue;
+          const batchArt=item.changes?.flyer&&['Entire series','This and following'].includes(item.fields?.FlyerScope);
+          if(batchArt){
+            const linked=qrsResolve_(table,item.eventId);
+            if(item.baseline?.seriesId!==linked.s.id||item.fields.FlyerKind==='schedule')throw Error('Check the series and flyer before applying it.');
+          }
+          const result=phase==='sheet'?{prepared:true,needsCalendar:true}:{needsCalendar:false,...qdpInboxCorrect_(item,table)};
+          if(batchArt&&result.calendarCreated&&!result.error){
+            const fresh=qviEventTable_(false), {s,all,source}=qrsResolve_(fresh,item.eventId);
+            if(!qrsSame_(source.url,item.savedFlyer))throw Error('The source flyer changed. Check this series in Admin.');
+            qrsApplyArt_(fresh,s,all,item.fields.FlyerScope==='Entire series'?qrsToday_():source.day,item.savedFlyer,item.eventId,true);
+          }
+          results.push({id:item.id,...result});continue;
         }
         const key = 'qdp-discovery:v1:' + item.id, prior = sourceIndex.get(key) || [];
         if (prior.length > 1) throw new Error('This discovery source is duplicated in Events. Resolve it before retrying.');
@@ -465,6 +488,12 @@ function qdpInboxImport_(items, phase) {
           explicit: draft.explicit, flyer: draft.flyer, url: draft.url, location: draft.location, publish: 'No', edited: nowISO(), sourceKey: key,
           snapshot: draft.snapshot, createId: 'qdp' + qviHash_(ss_().getId() + '|' + key).slice(0, 48)};
         Object.keys(values).forEach(name => qviPut_(row, c, name, values[name]));
+        if(f.SeriesPlan){
+          qrsRequire_(table.headers);
+          row[table.headers.indexOf('SeriesPlan')]=f.SeriesPlan;
+          row[table.headers.indexOf('Repeat')]=QRS_RULES_[JSON.parse(f.SeriesPlan).rule];
+        }
+        if(table.headers.includes('FlyerKind')&&item.savedFlyer)row[table.headers.indexOf('FlyerKind')]=f.FlyerKind||'event';
         const lineup = table.headers.indexOf('Lineup_Raw'); if (lineup >= 0) row[lineup] = f.Lineup_Raw;
         qviApplyDerived_(row, c, draft, lookups, true);
         append.push(row);plans.push({item, eventId: id});sourceIndex.set(key, [{row}]);table.rows.push(row);known.push(qdpInboxEvent_(table, row, null, tz));
@@ -539,6 +568,7 @@ function qdpInboxCorrect_(item, table) {
     else if (key === 'flyer') qviPut_(next, c, 'flyer', desired[key]);
     else {const col = table.headers.indexOf('Lineup_Raw');if (col < 0) throw new Error('Events needs Lineup_Raw.');next[col] = desired[key];}
   }
+  if(desired.flyer)qdpInboxMarkArt_(table.headers,next,desired.flyer,item.fields);
   const resulting = qdpInboxEvent_(table, next);
   qdpApifyCorrectionCheckRange_(resulting.fields.start, resulting.fields.end);
   const formulas = table.sheet.getRange(target.number, 1, 1, table.headers.length).getFormulas()[0];
@@ -616,6 +646,7 @@ function qdpInboxCorrectFields_(item, table) {
     }
   }
   const plan = qdpArchiveAdminPrepareEvent_({expectedRevision: target.revision, fields}, target);
+  if(item.changes.flyer)qdpInboxMarkArt_(table.headers,plan.row,item.savedFlyer,item.fields);
   const next = qdpInboxEvent_(table, plan.row);
   qdpApifyCorrectionCheckRange_(next.fields.start, next.fields.end);
   const receiptRow = saved ? saved.number : receipts.sheet.getLastRow() + 1;
@@ -682,4 +713,10 @@ function qdpInboxCorrectionCalendarBody_(table,row,lookups) {
     venueId:read('venue'),artists:read('artists'),colls:read('colls'),party:read('party'),
     explicit:read('explicit'),flyer:read('flyer'),url:read('url'),location:read('location')},ss_().getSpreadsheetTimeZone());
   return qviCalendarBody_(draft,row,table.col,lookups,eventIdForApi_(read('calId')));
+}
+
+function qdpInboxMarkArt_(h,row,url,fields) {
+  if(!h.includes('FlyerKind'))return;
+  qrsSetFlyer_(h,row,url,row[h.indexOf('SeriesID')]?'This occurrence':'',fields?.FlyerKind||'event');
+  row[h.indexOf('SeriesFlyer')]='';
 }

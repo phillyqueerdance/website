@@ -6,6 +6,7 @@ const DEFAULT_APPS_SCRIPT_URL =
 
 const ALLOWED_ACTIONS = new Set([
   "admin.bootstrap",
+  "admin.series",
   "admin.events",
   "admin.status",
   "admin.save",

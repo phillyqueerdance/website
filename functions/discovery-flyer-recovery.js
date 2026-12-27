@@ -1,22 +1,22 @@
-// Recovery is limited to upcoming/undated inbox editions still missing artwork.
+// Recovery is limited to upcoming/undated inbox editions with missing artwork or temporary schedules.
 // This queue never imports, publishes, removes screening history or changes decisions.
 import {meta,setMeta,record,now,today,upcomingSQL} from './discovery-store.js';
 import {digest,sourceReference} from '../shared/discovery-identity.js';
 import {readSnapshot} from './discovery-snapshot.js';
 const validRun=id=>typeof id==='string'&&/^[-a-zA-Z0-9_:]{1,128}$/.test(id);
 const blocked=new Set(['importing','accepted']);
-const missingFlyer=item=>!String(item.fields.Flyer_URL||'').trim();
+const missingFlyer=item=>item.fields.FlyerScope!=='No flyer' && (!String(item.fields.Flyer_URL||'').trim() || item.fields.FlyerKind==='schedule');
 
 async function targets(db) {
   const rows=await db.prepare(`SELECT * FROM discovery_items WHERE kind='event' AND decision<>'EXCLUDE'
-    AND ${upcomingSQL} AND trim(COALESCE(json_extract(data,'$.fields.Flyer_URL'),''))=''
-    AND trim(COALESCE(json_extract(edits,'$.fields.Flyer_URL'),''))=''`).bind(today()).all();
+    AND ${upcomingSQL} AND (trim(COALESCE(json_extract(edits,'$.fields.Flyer_URL'),json_extract(data,'$.fields.Flyer_URL'),''))=''
+    OR COALESCE(json_extract(edits,'$.fields.FlyerKind'),json_extract(data,'$.fields.FlyerKind'))='schedule')`).bind(today()).all();
   const items=rows.results.map(record).filter(item=>!blocked.has(item.status)&&missingFlyer(item));
   const head=(await readSnapshot(db))?.value;
   const ids=new Set(items.map(item=>String(item.result?.eventId||item.eventId||'').toUpperCase()).filter(Boolean));
   const entries=(head?.index||[]).filter(entry=>entry.kind==='events'&&ids.has(entry.id.toUpperCase()));
-  const saved=entries.length?await db.prepare("SELECT key,json_extract(value,'$.fields.flyer') AS flyer FROM discovery_meta WHERE key IN (SELECT value FROM json_each(?))").bind(JSON.stringify(entries.map(entry=>entry.key))).all():{results:[]};
-  const captured=new Set(saved.results.filter(row=>row.flyer).map(row=>entries.find(entry=>entry.key===row.key).id.toUpperCase()));
+  const saved=entries.length?await db.prepare("SELECT key,json_extract(value,'$.fields.flyer') AS flyer,json_extract(value,'$.flyerKind') AS kind,json_extract(value,'$.flyerScope') AS scope FROM discovery_meta WHERE key IN (SELECT value FROM json_each(?))").bind(JSON.stringify(entries.map(entry=>entry.key))).all():{results:[]};
+  const captured=new Set(saved.results.filter(row=>row.scope==='No flyer'||row.flyer&&row.kind!=='schedule').map(row=>entries.find(entry=>entry.key===row.key).id.toUpperCase()));
   return items.filter(item=>!captured.has(String(item.result?.eventId||item.eventId||'').toUpperCase()));
 }
 async function groupsFor(db) {
@@ -69,7 +69,7 @@ export async function flyerRecoveryAction(db,action,body) {
       // A real staged flyer must exist. Imported/frozen proposal updates can be ignored
       // by the normal stage guard, so a file-save receipt alone cannot close this job.
       const source=row && JSON.parse(row.data);
-      if(item && (source.fields?.Flyer_URL===receipt.url || item.fields.Flyer_URL===receipt.url ||
+      if(item && (JSON.parse(item.fields.FlyerOptions||'[]').some(o=>o.url===receipt.url) || source.fields?.Flyer_URL===receipt.url || item.fields.Flyer_URL===receipt.url ||
         (item.kind==='correction' && (source.changes?.flyer===receipt.url || item.changes.flyer===receipt.url))))resolved.add(receipt.targetId);
     }
     const attempts=(state.attempts||0)+1,done=state.targetIds.every(id=>resolved.has(id));

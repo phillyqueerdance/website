@@ -145,6 +145,12 @@ export async function matchFacts(db, body) {
       else if(ownAliases.has(entry.sourceKey.replace(/^qdp-discovery:v1:/,''))) reason='edition alias';
       else if(entry.sources.some(source=>ownSources.has(source))) reason='shared source';
       else if(fact.date && fact.date===entry.date && title && title===normalized(entry.title) && venue && venue===venueKey(entry.location,entry.venueId)) reason='same date, title and venue';
+      else if(entry.kind==='events'&&fact.date&&fact.date===entry.date&&venue&&venue===venueKey(entry.location,entry.venueId)) {
+        const names=value=>String(value||'').split(/[;,\n]/).map(normalized).filter(n=>n.length>=3&&!['tba','tbd','unknown','djs'].includes(n));
+        const performers=names(byKey.get(entry.key)?.fields?.lineup);
+        if(names(fact.lineup).some(n=>performers.includes(n)||normalized(entry.title).includes(n))||performers.some(n=>title.includes(n)))
+          reason='same date, venue and performer — check title and room';
+      }
       if(reason) potentialMatches.push({kind:entry.kind,id:entry.id,reason,potentialCorrection:entry.kind!=='intake'});
     }
     const calendarCovered=Boolean(fact.date && startDay && endDay && fact.date>=startDay && fact.date<endDay);

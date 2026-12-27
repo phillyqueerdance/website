@@ -19,7 +19,7 @@ export async function recoveryPayload(review,snapshot) {
       if(!job.items.some(item=>item.id===id))throw new Error('Unrelated flyer recovery target.');
       const current=(snapshot.items||[]).find(item=>item.id===id);
       if(!current||current.decision==='EXCLUDE'||current.status==='importing'||current.status==='accepted')continue;
-      if(String(current.fields.Flyer_URL||'').trim())continue;
+      if(current.fields.FlyerScope==='No flyer'||String(current.fields.Flyer_URL||'').trim()&&current.fields.FlyerKind!=='schedule')continue;
       let eventId=current.result?.eventId||current.eventId||'';
       let baseline=(snapshot.events||[]).find(event=>event.eventId.toUpperCase()===eventId.toUpperCase());
       if(!baseline) {
@@ -30,18 +30,18 @@ export async function recoveryPayload(review,snapshot) {
         if(matches.length>1){issues.push({id,error:'Multiple existing editions match this recovery; retain the lead for interpretation.'});continue;}
         baseline=matches[0];eventId=baseline?.eventId||eventId;
       }
-      if(baseline?.fields.flyer)continue;
+      if(baseline?.flyerScope==='No flyer'||baseline?.fields.flyer&&baseline.flyerKind!=='schedule')continue;
       const common={fields:{...current.fields},date:current.fields.StartDate||current.date,title:current.title,
         sourceUrl:current.sourceUrl||job.sourceUrl,note:current.note,readiness:current.readiness,
         _review:{kind:'recovery',recoveryId:job.id,index:id}};
       if(eventId) {
         if(!baseline){issues.push({id,error:'An imported event needs its current EventID baseline before proposing recovered artwork.'});continue;}
         if(!common.date)common.date=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(baseline.fields.start));
-        const fields={...common.fields,StartDate:common.date,Instagram_URL:job.sourceUrl};
+        const fields={StartDate:common.date,Instagram_URL:job.sourceUrl,'Title (internal)':baseline.title,Location:baseline.location||''};
         const discovery=await discoveryIdentity(fields,'correction','flyer-recovery|'+eventId+'|'+selection.visualId);
         items.push({...common,fields,kind:'correction',eventId,baseline,changes:{flyer:''},discovery,listingUrl:current.listingUrl||'https://queerdancephilly.com/?event='+encodeURIComponent(eventId)});
       } else if(!['ready','imported','existing'].includes(current.status)) {
-        items.push({...common,kind:'event',discovery:current.discovery,recoveryFor:current.id,_preservationId:current.id,changes:{}});
+        items.push({...common,kind:'event',discovery:current.discovery,recoveryFor:current.fields.Flyer_URL?undefined:current.id,_preservationId:current.id,changes:{}});
       }
     }
   }
@@ -53,6 +53,8 @@ export async function pipelinePayload(review,snapshot) {
   for(const [index,candidate] of (review.candidates||[]).entries()) {
     const item=await candidateItem(candidate);if(!item)continue;
     item._review={kind:'candidate',index};
+    const suspects=(snapshot.comparisons||[]).find(c=>c.factKey===index)?.potentialMatches?.filter(e=>e.reason.includes('performer'))||[];
+    if(suspects.length)item.fields.MatchWarning='Possible duplicate. Same date, venue and performer as '+suspects.map(e=>e.id).join(', ')+'. Check the title and room before including.';
     if(!item.discovery)item._preservationId=await digest('undated|'+JSON.stringify([item.fields['Title (internal)'],item.fields.Location,item.fields.Event_URL]));
     payload.items.push(item);
   }
@@ -80,6 +82,25 @@ export async function pipelinePayload(review,snapshot) {
     }
   }
   const recovery=await recoveryPayload(review,snapshot);payload.items.push(...recovery.items);payload.recoveryIssues=recovery.issues;
+  const seen=new Set();
+  for(const item of payload.items) {
+    const info=item._review;
+    const selected=(review.flyers||[]).filter(f=>info.kind==='recovery'?f.recoveryId===info.recoveryId&&f.targetIds?.includes(info.index):
+      f[info.kind+'Index']===info.index);
+    if(item.kind!=='correction'||!selected.length)continue;
+    if(selected.length!==1)throw Error('Use a separate correction for each distinct flyer design.');
+    const choice=selected[0];
+    const key=await digest('artwork|'+item.eventId.toUpperCase()+'|'+choice.visualId);
+    const current=(snapshot.items||[]).find(existing=>existing.id===key);
+    if(seen.has(key)||current?.decision==='EXCLUDE'||['imported','accepted','ready','existing'].includes(current?.status)){
+      item._ignore=true;continue;
+    }
+    seen.add(key);
+    item.fields.FlyerDesign=choice.visualId;item.fields.FlyerKind=choice.kind||'event';
+    item.discovery={...item.discovery,id:key,aliases:[key]};
+    item.note=[item.note, item.baseline?.flyerKind==='schedule'?'Replace temporary schedule with the new design?':'Review this design for this night.'].filter(Boolean).join(' ');
+  }
+  payload.items=payload.items.filter(item=>!item._ignore);
   return payload;
 }
 if(process.argv[1] && new URL(import.meta.url).pathname===process.argv[1]) {

@@ -48,6 +48,12 @@ async function importSelected(context,db,body) {
   const current=await db.prepare('SELECT * FROM discovery_items WHERE id IN (SELECT value FROM json_each(?))')
     .bind(JSON.stringify(body.items.map(item=>item.id))).all();
   const byId=new Map(current.results.map(row=>[row.id,row])),claims=[],candidates=[];
+  if(current.results.some(row=>{
+    const f=record(row).fields;return f.SeriesPlan || ['Entire series','This and following'].includes(f.FlyerScope);
+  })){
+    const version=await apps(context.env,{action:'admin.discovery.import',phase:'capabilities',items:[]});
+    if(!version.series)throw Error('Install the recurring event update and run Set up recurring events in the Index before importing this selection.');
+  }
   for(const requested of body.items) {
     const row=byId.get(requested.id);
     if(!row||row.version!==requested.version) {results.push({id:requested.id,error:'This proposal changed. Reload it before importing.'});continue;}
@@ -162,7 +168,7 @@ export async function discoveryRequest(context,isTask=false) {
       try {
         const options=await apps(context.env,{action:'admin.discovery.import',phase:'capabilities',items:[]});
         if(options.importVersion!==2)throw new Error('Update DiscoveryInbox.gs before using the batched import.');
-        result={phased:true,batchSize:20,optionalFlyer:true,optionalDetails:options.optionalDetails===true};
+        result={phased:true,batchSize:20,optionalFlyer:true,optionalDetails:options.optionalDetails===true,series:options.series===true};
       } catch(error) {
         if(!/Import between one and five proposals/.test(error.message))throw error;
         result={phased:false,batchSize:5,optionalFlyer:false,notice:'Install the updated DiscoveryInbox.gs to enable batched imports and events without flyers. Using the current importer for this selection.'};

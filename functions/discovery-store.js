@@ -74,10 +74,22 @@ export function cleanFields(raw) {
     'Location','Description','Lineup_Raw','RawFlyerURL','Flyer_URL','Event_URL','Instagram_URL','Review_notes',
     'VenueID','ArtistIDs (comma-separated)','PartyID','HostCollectiveIDs (comma-separated)',
     'Title_Public (auto w/ emojis)','Status','Address (from Venue)','Neighborhood (from Venue)',
-    'Publish_To_Web','Ticket_URL','Source_URL','PhotoURLs'];
+    'Publish_To_Web','Ticket_URL','Source_URL','PhotoURLs','SeriesPlan','SeriesEvidence','FlyerKind','FlyerScope',
+    'MatchWarning','FlyerDesign','FlyerOptions','IgnoredDesigns','ArtworkDecision','SuggestedSeries'];
   const out={};
   for(const key of allowed) if(raw[key]!=null) {
     if(typeof raw[key]!=='string'||raw[key].length>50000) throw new Error('Invalid '+key+'.');
+    if(key==='FlyerOptions'&&raw[key]){
+      const list=JSON.parse(raw[key]);
+      if(!Array.isArray(list)||list.some(v=>!v||typeof v.id!=='string'||typeof v.url!=='string'||
+        !/^https:\/\//i.test(v.url)||!['event','series','schedule'].includes(v.kind)))throw Error('Invalid alternate flyer.');
+    }
+    if(key==='FlyerKind'&&raw[key]&&!['event','series','schedule'].includes(raw[key]))throw Error('Choose the type of artwork.');
+    if((key==='SeriesPlan'||key==='SuggestedSeries')&&raw[key]){
+      const plan=JSON.parse(raw[key]);
+      if(!plan||!['weekly','fortnight','nth','last','day','custom'].includes(plan.rule)||
+        [plan.dates,plan.skip].some(xs=>xs!==undefined&&(!Array.isArray(xs)||xs.length>100||xs.some(d=>!/^\d{4}-\d{2}-\d{2}$/.test(d)))))throw Error('Check the repeat schedule.');
+    }
     out[key]=raw[key];
   }
   return out;
@@ -123,7 +135,35 @@ export async function stage(db, items) {
       const prior=await db.prepare('SELECT kind,date FROM discovery_items WHERE id=?').bind(raw.continueUndated).first();
       if(!prior || prior.kind!=='event' || prior.date!=='' || raw.discovery?.date!=='' || raw.discovery?.id!==raw.continueUndated || raw.kind!=='event')throw new Error('Undated proposal no longer available.');
     }
-    values.push(await normalizeItem(raw));
+    let item=await normalizeItem(raw);
+    // Pending listings keep their current artwork. Merge only new designs, including
+    // concurrent suggestions from another source, never the owner's decisions.
+    if(item.kind==='event'){
+      const existing=await db.prepare('SELECT * FROM discovery_items WHERE id=?').bind(item.id).first();
+      const earlier=values.find(v=>v.id===item.id);
+      if(existing||earlier){
+        const before=earlier?.data.fields||record(existing).fields,f={...item.data.fields};
+        const options=new Map();
+        for(const field of [before.FlyerOptions,f.FlyerOptions])if(field)for(const opt of JSON.parse(field)){
+          if(opt?.id && /^https:\/\//.test(opt.url))options.set(opt.id,opt);
+        }
+        if(before.Flyer_URL){
+          if(f.Flyer_URL&&f.Flyer_URL!==before.Flyer_URL&&f.FlyerDesign&&f.FlyerDesign!==before.FlyerDesign){
+            options.set(f.FlyerDesign,{id:f.FlyerDesign,url:f.Flyer_URL,kind:f.FlyerKind||'event'});
+          }
+          for(const k of ['Flyer_URL','RawFlyerURL','FlyerKind','FlyerDesign']) {
+            if(before[k])f[k]=before[k];else delete f[k];
+          }
+        }
+        if(options.size)f.FlyerOptions=JSON.stringify([...options.values()]);
+        if(existing?.decision==='INCLUDE'&&f.SeriesPlan&&f.SeriesPlan!==before.SeriesPlan){
+          f.SuggestedSeries=f.SeriesPlan;delete f.SeriesPlan;
+        }
+        for(const k of ['SeriesPlan','SeriesEvidence','SuggestedSeries','MatchWarning'])if(!f[k]&&before[k])f[k]=before[k];
+        item=await normalizeItem({...raw,fields:f});
+      }
+    }
+    values.push(item);
   }
   for(const item of values) {
     if(item.recoveryUrl){
@@ -196,6 +236,12 @@ export async function saveItem(db,body) {
   if(!['WAIT','INCLUDE','EXCLUDE'].includes(decision))throw new Error('Choose Include, Wait or Exclude.');
   const selected=body.selectedFields??current.selectedFields;
   if(!Array.isArray(selected)||selected.some(k=>!Object.hasOwn(changes,k)))throw new Error('Select available correction fields.');
+  if(current.kind==='correction'&&current.eventId&&decision==='INCLUDE'&&selected.includes('flyer')){
+    const other=await db.prepare(`SELECT id FROM discovery_items WHERE id<>? AND kind='correction' AND decision='INCLUDE'
+      AND status NOT IN ('imported','existing') AND upper(json_extract(data,'$.eventId'))=upper(?)
+      AND EXISTS(SELECT 1 FROM json_each(edits,'$.selectedFields') WHERE value='flyer') LIMIT 1`).bind(row.id,current.eventId).first();
+    if(other)throw Error('Another design is selected for this night. Set that suggestion to Decide later before choosing a different one.');
+  }
   edits.selectedFields=selected;
   if(body.baseline && (body.baseline.eventId!==current.eventId || JSON.stringify(body.baseline).length>180000))throw new Error('Invalid listing comparison.');
   if(body.baseline && current.kind==='correction' && decision==='INCLUDE') edits.baseline=body.baseline;
@@ -208,7 +254,9 @@ export async function saveItem(db,body) {
   }
   const nonce=crypto.randomUUID();
   edits._nonce=nonce;
-  const stamp=now(),aliases=current.discovery.aliases,statements=[db.prepare(`UPDATE discovery_items SET edits=?,decision=?,
+  const artOnly=current.kind==='correction' && (edits.fields.ArtworkDecision==='keep' ||
+    current.fields.FlyerDesign || Object.keys(current.changes).every(key=>key==='flyer')&&current.changes.flyer);
+  const stamp=now(),aliases=artOnly?[row.id]:current.discovery.aliases,statements=[db.prepare(`UPDATE discovery_items SET edits=?,decision=?,
     version=version+1,is_new=0,is_updated=0,error='',status='pending',updated_at=? WHERE id=? AND version=? AND status<>'importing'`)
     .bind(JSON.stringify(edits),decision,stamp,row.id,row.version)];
   // Include is intent here; a separate status records completed imports.
