@@ -1,6 +1,18 @@
 # QDP public-data publisher, event pages, and profiles
 
-## December 3 audit release
+## Recurrence and flyer updates, v7.5.0
+
+In the existing bound project replace Core.gs, Imports.gs and DiscoveryInbox.gs with the release copies. Add RecurringEvents.gs once. Keep the current PublicData, ArchiveReview, triggers and services. Reload the Index, run QDP → Recurring events → Set up recurring events, then Pull Calendar → Sheet (Windowed). Update the existing web app deployment to a new version with the same URL. Refresh Admin.
+
+Setup appends Repeat and FlyerScope to Events and hides five bookkeeping columns. Never enter a parent ID in CalendarEventId. Each actual night has a separate EventID. Pull links native Google series from their parent IDs. Separate listings with similar titles stay independent.
+
+For manual entry fill one first night, set Publish_To_Web to Yes when ready, choose Repeat, and use Create events → Create selected rows in Google Calendar. Check the dates and reusable fields before confirming. Dates follow the existing Calendar sync window. A guest, description, link or poster stays on the first date unless explicitly shared.
+
+For existing events choose a saved poster and use Recurring events → Use this flyer for the series. To share art without creating a series, select the source and blank rows and use Apply flyer to selected occurrences. For individual overrides, choose FlyerScope and run Update Flyer URLs (from RawFlyerURL). Temporary schedule marks a venue roundup. Use series flyer removes an override. Run the usual website refresh after manual edits.
+
+Reminders appear in the spreadsheet, Admin and Discovery Review seven days before the eight-week check. Renewing only moves the check. Cancel removes one future instance. End after date retains the date and truncates Calendar and QDP together. Review moved dates across a cutoff before ending. To change the cadence of an active series, keep its history by ending after its last valid date and creating the next pattern on a new row.
+
+## December 3 audit release (historical)
 
 For the current Index, replace **Core.gs**, **PublicData.gs**, **DiscoveryInbox.gs**, **ArchiveReview.gs** and **ArchiveBackfill.gs** together. Save and update the existing web-app deployment to a new version, keeping its URL, credentials and triggers. Imports.gs, scraper.gs and ApifyAdminImport.gs are unchanged. The repository's historical archive-feed.gs also recognizes Music_Link; do not add it to an Index using the complete PublicData.gs.
 

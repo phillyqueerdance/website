@@ -9,7 +9,9 @@
   <link rel="stylesheet" href="/admin/apify-import.css?v=20261120-daily-1">
   <link rel="stylesheet" href="/admin/discovery.css?v=20261226-2">
   <script src="/admin/event-time.js?v=20261226-1" defer></script>
-  <script type="module" src="/admin/discovery.js?v=20261226-2"></script>
+  <link rel="stylesheet" href="/admin/recurring.css?v=20261227-1">
+  <script src="/admin/recurring.js?v=20261227-1" defer></script>
+  <script type="module" src="/admin/discovery.js?v=20261227-series"></script>
 </head>
 <body class="apify-page discovery-page">
   <header class="admin-header discovery-header"><div class="admin-brand"><img class="brand-mark" src="/favicon.png" width="48" height="48" alt="">
@@ -28,6 +30,7 @@
         <div class="discovery-check-heading"><h3 id="check-title">Check on Instagram</h3><span id="check-date"></span></div>
         <div id="account-checks" aria-live="polite">Loading scrape results…</div>
       </section>
+      <section id="series-panel" aria-label="Series renewals" hidden></section>
       <div class="discovery-toolbar"><label>View <select id="view"><option value="all">All pending</option><option value="new">New</option>
         <option value="updated">Updated</option><option value="waiting">Waiting</option><option value="failed">Failed</option>
         <option value="excluded">Excluded</option><option value="imported">Imported</option></select></label>

@@ -81,6 +81,7 @@ function controls() {
       button.disabled = disabled;
       button.setAttribute('aria-pressed', String(ui.item.decision === button.dataset.decision));
     }
+    for(const b of ui.artButtons||[])b.disabled=disabled;
     if (ui.retry) ui.retry.disabled = !!busy || ui.comparing || saving.has(ui.item.id);
   }
 }
@@ -100,6 +101,14 @@ function comparisonNote(ui) {
 function save(ui, {decision, notify = false} = {}) {
   const item = ui.item;
   clearTimeout(ui.editTimer);
+  if(decision==='INCLUDE' && item.fields.SeriesPlan){
+    try{
+      const p=JSON.parse(item.fields.SeriesPlan);
+      if(!item.fields.StartDate || (p.rule==='custom'&&!p.dates?.length) ||
+        p.end==='until'&&(!p.until||p.until<=item.fields.StartDate) ||
+        p.end==='count'&&(!Number.isInteger(p.count)||p.count<2)) throw Error();
+    }catch{cardMessage(ui,'Check the repeat dates before including this series.','error',true);return Promise.reject(Error('Invalid series dates.'));}
+  }
   if (decision) item.decision = decision;
   if (!decision && !notify && !dirty.has(item.id)) return saving.get(item.id) || Promise.resolve();
   dirty.set(item.id, ui);
@@ -413,6 +422,53 @@ function decisionButtons(ui) {
   }
   return choices;
 }
+function artworkActions(ui,media,edit){
+  const item=ui.item, f=item.fields;
+  if(f.FlyerKind)media.append(node('strong',({schedule:'Temporary schedule',series:'Series flyer',event:'Event flyer'})[f.FlyerKind]||'Artwork'));
+  if(f.SuggestedSeries && !f.SeriesPlan){
+    const apply=node('button','Review new repeat schedule','series-btn');apply.type='button';
+    apply.onclick=async()=>{edit('SeriesPlan',f.SuggestedSeries);edit('SuggestedSeries','');await save(ui,{decision:'WAIT'});await flushEdits();await load();};
+    media.append(apply);
+  }
+  if(f.SeriesEvidence)ui.editor.prepend(node('p',f.SeriesEvidence,'series-note apify-wide'));
+  if(f.MatchWarning)ui.editor.prepend(node('p',f.MatchWarning,'series-warning apify-wide'));
+  const box=node('div','','series-art-actions');ui.artButtons=[];
+  const add=(label,run)=>{
+    const b=node('button',label,'series-btn');b.type='button';b.onclick=()=>run().catch(e=>cardMessage(ui,e.message,'error',true));
+    ui.artButtons.push(b);box.append(b);
+  };
+  if(item.kind==='correction'&&item.changes.flyer&&!locked(item)){
+    const check=ui.editor.querySelector('[data-field="flyer"] input[type="checkbox"]');
+    add('Use suggested flyer',async()=>{
+      if(check)check.checked=true;
+      item.selectedFields=[...new Set([...item.selectedFields,'flyer'])];await save(ui,{decision:'INCLUDE',notify:true});
+    });
+    add('Keep current flyer',async()=>{
+      item.selectedFields=item.selectedFields.filter(k=>k!=='flyer');if(check)check.checked=false;
+      edit('ArtworkDecision','keep');
+      await save(ui,{decision:Object.keys(item.changes).every(k=>k==='flyer')?'EXCLUDE':'WAIT',notify:true});
+      box.replaceChildren(node('span','Current flyer kept.'));
+    });
+    add('Decide later',async()=>save(ui,{decision:'WAIT',notify:true}));
+  }
+  if(item.kind==='event'&&f.FlyerOptions&&!locked(item)){
+    let options=[];try{options=JSON.parse(f.FlyerOptions);}catch{}
+    const ignored=new Set((f.IgnoredDesigns||'').split(',').filter(Boolean));
+    for(const opt of options){
+      if(!opt.url||ignored.has(opt.id)||opt.url===f.Flyer_URL)continue;
+      box.append(flyer(opt.url,'Suggested flyer'));
+      add('Use suggested flyer',async()=>{
+        edit('Flyer_URL',opt.url);edit('FlyerKind',opt.kind);edit('FlyerDesign',opt.id);
+        await save(ui,{notify:true});await flushEdits();await load();
+      });
+      add('Keep current flyer',async()=>{
+        ignored.add(opt.id);edit('IgnoredDesigns',[...ignored].join(','));await save(ui,{notify:true});await flushEdits();await load();
+      });
+      add('Decide later',async()=>save(ui,{decision:'WAIT',notify:true}));
+    }
+  }
+  if(box.childElementCount)media.append(box);
+}
 function card(item) {
   const article = node('article', '', 'apify-card'); article.dataset.kind = item.kind; article.dataset.id = item.id;
   const heading = node('div', '', 'apify-card-header'), summary = node('div', '', 'discovery-card-title');
@@ -444,6 +500,34 @@ function card(item) {
   if (item.result?.eventId) { const edit = link('Edit accepted event', location.origin + '/admin/?editEvent=' + encodeURIComponent(item.result.eventId) + '#events'); if (edit) media.append(edit); }
   ui.editor = node('fieldset', '', 'apify-editor'); ui.editor.disabled = locked(item);
   if (item.kind === 'correction') correctionEditor(ui); else eventEditor(ui);
+  if(globalThis.QDPSeries) {
+    const edit=(key,value)=>{ui.edits.fields[key]=item.fields[key]=value;markDirty(ui);saveOnChange(ui);};
+    if(item.kind==='event'){
+      const editor=globalThis.QDPSeries.editor(item,edit);
+      ui.editor.append(editor);
+      ui.editor.addEventListener('change',e=>{if(!editor.contains(e.target))editor.refresh();});
+    }
+    if(item.changes.flyer && item.baseline?.seriesId&&item.fields.FlyerKind!=='schedule'){
+      const scope=node('select');
+      for(const value of ['This occurrence','Entire series','This and following'])scope.add(new Option(value,value));
+      scope.value=item.fields.FlyerScope||'This occurrence';
+      const label=node('label','Flyer applies to','series-scope');label.append(scope);ui.editor.append(label);
+      const note=node('p','','series-note apify-wide');ui.editor.append(note);
+      scope.addEventListener('change',async()=>{
+        const value=scope.value;note.textContent='';
+        if(value==='This occurrence'){edit('FlyerScope',value);return;}
+        scope.disabled=true;
+        try{
+          const info=await seriesRequest('admin.series',{mode:'detail',eventId:item.eventId});
+          const dates=info.dates.filter(x=>(!x.personal||x.eventId===item.eventId)&&(value==='Entire series'||x.day>=info.day));
+          note.textContent='Includes new dates and these current nights · '+dates.map(x=>x.day).join(', ')+'. Other custom flyers stay in place.';
+          edit('FlyerScope',value);
+        }catch(e){scope.value=item.fields.FlyerScope||'This occurrence';note.textContent=e.message;}
+        finally{scope.disabled=false;}
+      });
+    }
+    artworkActions(ui,media,edit);
+  }
   ui.differences=node('details','','discovery-more');showSourceDifferences(ui);ui.editor.append(ui.differences);
   ui.save = node('button', 'Save edits', 'discovery-button'); ui.save.type = 'button';
   ui.save.addEventListener('click', async () => {
@@ -614,3 +698,18 @@ el.export.addEventListener('click', () => action(el.export, 'Preparing Excel…'
 }));
 window.addEventListener('beforeunload', event => { if (dirty.size || saving.size) { event.preventDefault(); event.returnValue = ''; } });
 load().catch(() => {});
+
+// Read through the existing owner endpoint. No access or writes from the task token.
+async function seriesRequest(action,body){
+    const res=await fetch('/admin/api',{method:'POST',credentials:'same-origin',cache:'no-store',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,action})});
+    const data=await res.json();if(!res.ok||data.ok!=='yes')throw Error(data.error||'Load the current Admin dashboard.');
+    return data;
+}
+if(globalThis.QDPSeries) {
+  const refreshSeries=async()=>{
+    const {series}=await seriesRequest('admin.series',{mode:'reminders'});
+    globalThis.QDPSeries.dashboard(series?.filter(s=>s.reminder),(id,mode)=>globalThis.QDPSeries.open(id,mode,seriesRequest,async()=>{await flushEdits();await refreshSeries();await load();}));
+  };
+  refreshSeries().catch(()=>{ /* Older deployments lack the series endpoint. */ });
+}

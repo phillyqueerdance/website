@@ -914,6 +914,14 @@ function renderEvent(event, venueOptions) {
     }
     partyInput.value = draft.partyId;
   }
+  if (event.recurring && globalThis.QDPSeries) {
+    const actions=card.querySelector(".event-flyer figcaption");
+    for(const [mode,title] of [["series","Apply flyer to recurring events"],["renew","Manage series"]]){
+      const button=document.createElement("button");
+      button.type="button";button.textContent=title;button.className="series-btn";
+      button.addEventListener("click",()=>openSeries(event.eventId,mode));actions.append(button);
+    }
+  }
   if (typeof event.flyerSource === "string") {
     card.querySelector(".flyer-source-field").hidden = false;
     flyerInput.value = draft.flyerSource;
@@ -1436,7 +1444,18 @@ function applySavedEvent(result, expectedId) {
   applySavedEvents(result, [expectedId]);
 }
 
+function openSeries(id,mode) {
+  if(state.busy||state.refreshing||state.uploads.size||unsavedCount()) {
+    showToast("Finish saving your edits before managing a series.",true); return;
+  }
+  globalThis.QDPSeries.open(id,mode,adminRequest,async()=>{
+    state.cards.clear();
+    await refreshDashboard({preserveDrafts:true});showToast("Series saved.");
+  });
+}
+
 function applyDashboard(result, { preserveDrafts = false } = {}) {
+  if ("series" in result) globalThis.QDPSeries?.dashboard(result.series,openSeries);
   const previous = new Map(state.events.map(event => [event.eventId, event]));
   const dirtyIds = new Set(state.events.filter(event => draftIsDirty(event, draftFor(event))).map(event => event.eventId));
   const edited = preserveDrafts ? new Map(state.events.filter(event => draftIsDirty(event, draftFor(event)))

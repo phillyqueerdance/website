@@ -22,6 +22,7 @@ from preprocess import normalize_dataset, partition, compare_schedule, fingerpri
 from media import prepare_media
 from profile_checks import profile_checks
 from flyer_recovery import recover_posts
+from artwork import compare_sources,validate_comparisons
 
 ROOT = Path(__file__).resolve().parent
 
@@ -363,7 +364,9 @@ class Pipeline:
         payload = {'runId': self.run_id, 'posts': self.data['inputs']['posts'], 'media': self.data['media'],
                    'venues': {key: {k: v for k, v in value.items() if k != 'next'} for key, value in venues.items()},
                    'searchPlan': search_plan(venues), 'noKeywordFiltering': True,
-                   'reviewContract': {'postReviews': 'One per new post: key, captionReviewed, flyerOutcome, reviewedSheets, fullResolutionVisuals, acknowledgedUnavailable.',
+                   'reviewContract': {'editionFacts':'Keep a key, date, title, location, lineup and sources for each possible event in each new post, even unchanged listings.',
+                    'artworkChecks':'For each matched edition and post, record key, eventId, current flyer URL (empty if none), outcome and correctionIndex for distinct artwork.',
+                    'postReviews': 'One per new post: key, captionReviewed, flyerOutcome, reviewedSheets, fullResolutionVisuals, acknowledgedUnavailable.',
                     'flyers': 'Verified original visualId plus candidateIndex/correctionIndex, or recoveryId and targetIds from flyerRecovery. Each chosen flyer requires a full-resolution inspection. Recovery only supplies artwork; retain the saved event facts.',
                     'facts': 'Supply edition date, source URLs, aliases and existing EventID when known. Undated leads cannot establish absence.',
                     'searchReceipts': 'Record targeted venue fallback queries and actual source coverage; broader discovery, news and mentions belong to the separate daily task.',
@@ -418,6 +421,7 @@ class Pipeline:
             facts = self.review_facts(review)
             snapshots = [self.api('match', {'facts': group}) for group in chunks(facts, 50)]
             snapshot = merge_matches(snapshots)
+            snapshot['artworkComparisons']=compare_sources(snapshot,self.directory,self.metrics)
             self.data['review']['matching'] = snapshot
             write_json(self.directory / 'matching.json', snapshot)
         self.save()
@@ -489,7 +493,19 @@ class Pipeline:
                         item['readiness'] = 'waiting: flyer preservation unconfirmed'
                         item['note'] = (item.get('note', '') + '\nFlyer identified; preservation unconfirmed: ' + str(error)).strip()
                         self.save(); continue
-                item['fields']['Flyer_URL'] = saved['url']; saved_posts.add(asset['postKey'])
+                fields=item['fields']
+                kind=selection.get('kind') or 'event'
+                if kind not in ('event','series','schedule'):
+                    raise ValueError('Classify selected artwork as event, series or schedule.')
+                saved_posts.add(asset['postKey'])
+                if item['kind']=='event' and fields.get('FlyerDesign') and fields.get('Flyer_URL') and item.get('_newDesign'):
+                    options=json.loads(fields.get('FlyerOptions') or '[]')
+                    if visual['visualId']!=fields['FlyerDesign'] and not any(o['id']==visual['visualId'] for o in options):
+                        options.append({'id':visual['visualId'],'url':saved['url'],'kind':kind})
+                    fields['FlyerOptions']=json.dumps(options)
+                    continue
+                item['_newDesign']=visual['visualId']
+                fields.update(Flyer_URL=saved['url'],FlyerDesign=visual['visualId'],FlyerKind=kind)
                 for error in self.state.get('flyerErrors', []):
                     if error['id'] == identity: error['resolvedAt'] = NOW()
                 if item.get('_review', {}).get('kind') == 'recovery': item['readiness'] = 'Flyer recovered; review saved event details.'
@@ -510,7 +526,7 @@ class Pipeline:
             recovered = []
             for item in payload['items']:
                 info = item.get('_review', {})
-                if info.get('kind') == 'recovery' and info.get('recoveryId') == job['id'] and item['fields'].get('Flyer_URL'):
+                if info.get('kind') == 'recovery' and info.get('recoveryId') == job['id'] and item.get('_newDesign'):
                     recovered.append({'targetId': info['index'], 'proposalId': item.get('discovery', {}).get('id') or item['_preservationId'], 'url': item['fields']['Flyer_URL']})
             assets = [asset for asset in self.data['media']['assets'] if asset['postKey'] == job['sourceRef']]
             selected = any(s.get('recoveryId') == job['id'] for s in self.data.get('review', {}).get('flyers', []))
@@ -541,6 +557,8 @@ class Pipeline:
             self.state['snapshot'] = self.api('snapshot.sync')
             snapshots = [self.api('match', {'facts': group}) for group in chunks(self.review_facts(review), 50)]
             snapshot = merge_matches(snapshots)
+            self.metrics['artworkChecks']=validate_comparisons(review,snapshot)
+            self.metrics['artworkComparisonGaps']=sum(c['outcome'] in ('ambiguous','unavailable') for c in review.get('artworkChecks',[]))
             payload_review = {**review, 'flyerRecoveryJobs': self.data['inputs'].get('flyerRecoveryJobs', [])}
             write_json(self.directory / 'review.json', payload_review); write_json(self.directory / 'matching.json', snapshot)
             subprocess.run(['node', str(ROOT / 'pipeline-payload.mjs'), str(self.directory / 'review.json'),
@@ -553,13 +571,14 @@ class Pipeline:
             for item in payload['items']:
                 if item['kind'] == 'event':
                     lineup = item['fields'].get('Lineup_Raw', '')
-                    ready = bool(item.get('date') and lineup and lineup.lower() not in ('tba','tbd','unknown') and item['fields'].get('Flyer_URL'))
+                    artists=bool(item['fields'].get('SeriesPlan') or (lineup and lineup.lower() not in ('tba','tbd','unknown')))
+                    ready = bool(item.get('date') and artists and item['fields'].get('Flyer_URL'))
                     if not ready:
-                        item['readiness'] = 'waiting: ' + ', '.join(name for name, present in [('date', item.get('date')), ('named lineup', lineup and lineup.lower() not in ('tba','tbd','unknown')), ('preserved flyer', item['fields'].get('Flyer_URL'))] if not present)
+                        item['readiness'] = 'waiting: ' + ', '.join(name for name, present in [('date', item.get('date')), ('named lineup', artists), ('preserved flyer', item['fields'].get('Flyer_URL'))] if not present)
                 # Review notes remain visible; human edits/decisions/receipts are owned by D1.
                 item['runId'] = self.run_id
             pending = [item for item in payload['items'] if delivered.get(fingerprint(item)) is None and
-                       (item.get('_review', {}).get('kind') != 'recovery' or item['fields'].get('Flyer_URL'))]
+                       (item.get('_review', {}).get('kind') != 'recovery' or item.get('_newDesign'))]
             for group in chunks(pending, 10):
                 result = self.api('stage', {'items': group})
                 if result.get('staged') != len(group): raise RuntimeError('Delivery was not fully confirmed.')
@@ -601,7 +620,7 @@ class Pipeline:
         self.state['coverage'].update({'flyerRecoveryPending': recovery_pending, 'flyerRecoveryIssues': payload.get('recoveryIssues', []), 'missingSearches': missing_searches, 'unreviewedVenueEntries': venue_missing,
             'venueUnavailable': venue_unavailable,
             'flyerPreservationErrors': active_flyer_errors,
-            'complete': not active_flyer_errors and not payload.get('recoveryIssues') and not missing_searches and not venue_missing and not coverage['unavailableMedia'] and not venue_unavailable})
+            'complete': not self.metrics.get('artworkComparisonGaps') and not active_flyer_errors and not payload.get('recoveryIssues') and not missing_searches and not venue_missing and not coverage['unavailableMedia'] and not venue_unavailable})
         self.save(); self.run_summary('delivered' if self.state['coverage']['complete'] else 'delivered_with_coverage_gaps')
         self.patch_checkpoint({'activeRun': None, 'last_completed_review_at': NOW(),
             'last_review_status': 'delivered' if self.state['coverage']['complete'] else 'delivered_with_coverage_gaps',
@@ -652,10 +671,16 @@ def facts_for(review):
         facts.append({'date': candidate.get('date') or fields.get('StartDate', ''),
             'sources': [u for u in [candidate.get('source_url'), fields.get('Instagram_URL'), fields.get('Event_URL')] if u],
             'title': candidate.get('title') or fields.get('Title (internal)', ''), 'location': candidate.get('location') or candidate.get('venue') or fields.get('Location', ''),
+            'lineup': candidate.get('lineup') or fields.get('Lineup_Raw',''),
             'venueId': fields.get('VenueID', ''), 'aliases': candidate.get('discovery', {}).get('aliases', [])})
     for correction in review.get('corrections', []):
         facts.append({'date': correction.get('Date') or correction.get('date', ''), 'eventId': correction.get('eventId'),
             'sources': [u for u in [correction.get('source_url'), correction.get('Instagram source')] if u]})
+    for fact in review.get('editionFacts',[]):
+        facts.append({k:fact[k] for k in ('date','title','location','lineup','venueId','eventId','sources') if k in fact})
+    for check in review.get('artworkChecks',[]):
+        if check.get('eventId') and not any(f.get('eventId')==check['eventId'] for f in facts):
+            facts.append({'eventId':check['eventId']})
     return facts
 
 

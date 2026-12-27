@@ -17,11 +17,16 @@ function setup(records=[candidate()],options={}) {
     set textContent(value){this._text=String(value);this.children=[];}
     get textContent(){return this._text+this.children.map(child=>child.textContent||'').join('');}
     get text(){return this.textContent;}
+    get childElementCount(){return this.children.length;}
     set value(value){this._value=String(value);}
     get value(){return this._value;}
     get options(){return this.children;}
     get selectedIndex(){return Math.max(0,this.children.findIndex(child=>child.value===this.value));}
-    append(...children){this.children.push(...children);}
+    append(...children){this.children.push(...children);for(const c of children)c.parentElement=this;}
+    add(option){if(!this.children.length||option.selected)this.value=option.value;this.append(option);}
+    prepend(child){this.children=this.children.filter(v=>v!==child);this.children.unshift(child);child.parentElement=this;}
+    contains(child){return child===this||this.children.some(c=>c.contains?.(child));}
+    querySelector(selector){return selector.includes('flyer')?walk(this).find(x=>x.type==='checkbox'&&x.attributes['aria-label']?.startsWith('Apply Flyer')):null;}
     replaceChildren(...children){this._text='';this.children=[...children];}
     setAttribute(name,value){this.attributes[name]=String(value);}
     addEventListener(name,listener){(this.listeners[name]||=[]).push(listener);}
@@ -70,6 +75,11 @@ function setup(records=[candidate()],options={}) {
     window:{addEventListener(){}},setTimeout(fn){timers.set(++timerId,fn);return timerId;},clearTimeout(id){timers.delete(id);},downloadReview:(...args)=>downloads.push(args)});
   vm.runInContext(workbook.match(/export const REVIEW_FIELDS = \[[\s\S]*?\n\];/)[0].replace('export ',''),context);
   vm.runInContext(fs.readFileSync(new URL('../admin/event-time.js',import.meta.url),'utf8'),context);
+  if(options.series){
+    context.Option=class extends Element{constructor(label,value,_,active){super('option');this.textContent=label;this.value=value;this.selected=active;}};
+    vm.runInContext(fs.readFileSync(new URL('../admin/recurring.js',import.meta.url),'utf8'),context);
+    context.QDPSeries=context.window.QDPSeries;
+  }
   vm.runInContext(source,context);
   const settle=async()=>{for(let i=0;i<80;i++)await Promise.resolve();};
   const walk=root=>root.children.flatMap(child=>[child,...walk(child)]);
@@ -283,4 +293,29 @@ test('leaving a field to click a decision includes the edit in one request', asy
   assert.equal(saves.length,1);
   assert.equal(saves[0].fields.Description,input.value);
   assert.equal(saves[0].decision,'INCLUDE');
+});
+
+test('recurring editor previews custom dates and saves only the changed plan',async()=>{
+  const h=setup([candidate()],{series:true});await h.settle();
+  const root=h.find(e=>e.className.includes('series-box'))[0];
+  const rule=h.walk(root).find(e=>e.tagName==='SELECT');
+  rule.value='fortnight';await root.emit('change');
+  await h.settle();
+  const plan=JSON.parse(h.state.records[0].fields.SeriesPlan);
+  assert.equal(plan.rule,'fortnight');assert.equal(plan.reuseLineup,false);
+  assert.ok(h.walk(root).find(e=>e.className==='series-dates').textContent.includes('2100'));
+  assert.equal(h.state.records[0].decision,'WAIT');
+});
+test('flyer-only controls select the design, then allow deciding later or keeping current',async()=>{
+  const h=setup([correction({changes:{flyer:'https://example.org/new.png'},baseline:{...current,seriesId:'master'}})],{series:true});
+  await h.settle();
+  assert.ok(h.find(e=>e.className==='series-scope').length);
+  const click=async name=>{await h.button(name).onclick();await h.settle();};
+  await click('Use suggested flyer');
+  assert.equal(h.state.records[0].decision,'INCLUDE');
+  assert.deepEqual(plain(h.state.records[0].selectedFields),['flyer']);
+  await click('Decide later');assert.equal(h.state.records[0].decision,'WAIT');
+  await click('Keep current flyer');assert.equal(h.state.records[0].decision,'EXCLUDE');
+  assert.equal(h.state.records[0].fields.ArtworkDecision,'keep');
+  assert.equal(h.requests.some(b=>b.action==='import'),false);
 });
