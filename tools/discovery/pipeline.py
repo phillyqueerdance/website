@@ -367,6 +367,7 @@ class Pipeline:
                    'reviewContract': {'editionFacts':'Keep a key, date, title, location, lineup and sources for each possible event in each new post, even unchanged listings.',
                     'artworkChecks':'For each matched edition and post, record key, eventId, current flyer URL (empty if none), outcome and correctionIndex for distinct artwork.',
                     'postReviews': 'One per new post: key, captionReviewed, flyerOutcome, reviewedSheets, fullResolutionVisuals, acknowledgedUnavailable.',
+                    'corrections': 'Combine factual changes and artwork for the same event. Every distinct design can share its correctionIndex. Admin groups sources by EventID.',
                     'flyers': 'Verified original visualId plus candidateIndex/correctionIndex, or recoveryId and targetIds from flyerRecovery. Each chosen flyer requires a full-resolution inspection. Recovery only supplies artwork; retain the saved event facts.',
                     'facts': 'Supply edition date, source URLs, aliases and existing EventID when known. Undated leads cannot establish absence.',
                     'searchReceipts': 'Record targeted venue fallback queries and actual source coverage; broader discovery, news and mentions belong to the separate daily task.',
@@ -439,9 +440,11 @@ class Pipeline:
             if not any(image['visualId'] == selection.get('visualId') for asset in assets for image in asset.get('images', [])):
                 raise ValueError('Recovery artwork must belong to the reviewed recovery post.')
             return [item for item in payload['items'] if item.get('_review', {}).get('kind') == 'recovery' and
-                    item['_review']['recoveryId'] == job['id'] and item['_review']['index'] in selection['targetIds']]
+                    item['_review']['recoveryId'] == job['id'] and item['_review']['index'] in selection['targetIds'] and
+                    (item['kind'] != 'correction' or item['fields'].get('FlyerDesign') == selection['visualId'])]
         target = {'kind': 'candidate', 'index': selection['candidateIndex']} if 'candidateIndex' in selection else {'kind': 'correction', 'index': selection['correctionIndex']}
-        return [item for item in payload['items'] if item.get('_review') == target]
+        return [item for item in payload['items'] if item.get('_review') == target and
+                (item['kind'] != 'correction' or item['fields'].get('FlyerDesign') == selection['visualId'])]
 
     def upload_original(self, identity, visual, asset, original):
         image = visual['kind'] != 'frame'
@@ -584,6 +587,8 @@ class Pipeline:
                 if result.get('staged') != len(group): raise RuntimeError('Delivery was not fully confirmed.')
                 for item, identity in zip(group, result['ids']): delivered[fingerprint(item)] = identity
                 self.save()
+            self.metrics['correctionCards'] = len({item['eventId'].strip().upper() for item in payload['items']
+                                                   if item['kind'] == 'correction' and fingerprint(item) in delivered})
             # Mark sources only after all proposals and preservation receipts are durable.
             markers = []
             reviews = {r['key']: r for r in review.get('postReviews', [])}

@@ -82,25 +82,27 @@ export async function pipelinePayload(review,snapshot) {
     }
   }
   const recovery=await recoveryPayload(review,snapshot);payload.items.push(...recovery.items);payload.recoveryIssues=recovery.issues;
-  const seen=new Set();
+  // One correctionIndex can cover factual edits and several designs. Keep a
+  // stable preservation receipt for each visual, including older submissions.
+  // A dismissed photo must never suppress a factual update on the same post.
+  const seen=new Set(),evidence=[];
   for(const item of payload.items) {
     const info=item._review;
     const selected=(review.flyers||[]).filter(f=>info.kind==='recovery'?f.recoveryId===info.recoveryId&&f.targetIds?.includes(info.index):
       f[info.kind+'Index']===info.index);
-    if(item.kind!=='correction'||!selected.length)continue;
-    if(selected.length!==1)throw Error('Use a separate correction for each distinct flyer design.');
-    const choice=selected[0];
-    const key=await digest('artwork|'+item.eventId.toUpperCase()+'|'+choice.visualId);
-    const current=(snapshot.items||[]).find(existing=>existing.id===key);
-    if(seen.has(key)||current?.decision==='EXCLUDE'||['imported','accepted','ready','existing'].includes(current?.status)){
-      item._ignore=true;continue;
+    if(item.kind!=='correction'||!selected.length){evidence.push(item);continue;}
+    const facts={...item.changes};delete facts.flyer;
+    if(Object.keys(facts).length)evidence.push({...item,changes:facts,_review:{...info,kind:'facts'}});
+    for(const choice of selected){
+      const key=await digest('artwork|'+item.eventId.toUpperCase()+'|'+choice.visualId);
+      const current=(snapshot.items||[]).find(existing=>existing.id===key);
+      if(seen.has(key)||current?.decision==='EXCLUDE'||['imported','accepted','ready','existing'].includes(current?.status))continue;
+      seen.add(key);
+      evidence.push({...item,fields:{...item.fields,FlyerDesign:choice.visualId,FlyerKind:choice.kind||'event'},
+        changes:info.kind==='recovery'?{flyer:''}:{},discovery:{...item.discovery,id:key,aliases:[key]}});
     }
-    seen.add(key);
-    item.fields.FlyerDesign=choice.visualId;item.fields.FlyerKind=choice.kind||'event';
-    item.discovery={...item.discovery,id:key,aliases:[key]};
-    item.note=[item.note, item.baseline?.flyerKind==='schedule'?'Replace temporary schedule with the new design?':'Review this design for this night.'].filter(Boolean).join(' ');
   }
-  payload.items=payload.items.filter(item=>!item._ignore);
+  payload.items=evidence;
   return payload;
 }
 if(process.argv[1] && new URL(import.meta.url).pathname===process.argv[1]) {

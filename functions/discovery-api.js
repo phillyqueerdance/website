@@ -1,7 +1,7 @@
 import {latestProfileCheck} from './discovery-profiles.js';
 import {performanceAction, PERFORMANCE_ACTIONS} from './discovery-performance.js';
 import { verifyAccess, requestAppsScriptAdmin } from './admin/api.js';
-import {database,record,meta,setMeta,stage,listItems,saveItem,reserveBudget,today,now,TASK_ACTIONS,discoveryOrderSQL,reviewCounts,reviewScopeSQL} from './discovery-store.js';
+import {database,meta,setMeta,stage,listItems,saveItem,reserveBudget,today,now,TASK_ACTIONS,reviewCounts,reviewUnitSQL,versionsSQL,importReviews,selectedReviews} from './discovery-store.js';
 
 const response=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'private, no-store','X-Robots-Tag':'noindex, nofollow','X-Content-Type-Options':'nosniff'}});
 async function bodyJSON(request) {
@@ -45,34 +45,34 @@ async function importSelected(context,db,body) {
   if(!Array.isArray(body.items)||!body.items.length||body.items.length>20)throw new Error('Import up to twenty selected proposals per request.');
   if(body.items.some(item=>!item||!/^[a-f0-9]{64}$/.test(item.id)||!Number.isInteger(item.version))||new Set(body.items.map(item=>item.id)).size!==body.items.length)throw new Error('Choose unique, saved proposals.');
   const claimed=[],results=[],token=crypto.randomUUID(),stamp=now(),lease=Date.now()+7*60000;
-  const current=await db.prepare('SELECT * FROM discovery_items WHERE id IN (SELECT value FROM json_each(?))')
-    .bind(JSON.stringify(body.items.map(item=>item.id))).all();
-  const byId=new Map(current.results.map(row=>[row.id,row])),claims=[],candidates=[];
-  if(current.results.some(row=>{
-    const f=record(row).fields;return f.SeriesPlan || ['Entire series','This and following'].includes(f.FlyerScope);
-  })){
+  const byId=await importReviews(db,body.items),claims=[],candidates=[];
+  if([...byId.values()].some(({item})=>item.fields.SeriesPlan ||
+    item.selectedFields.includes('flyer') && ['Entire series','This and following'].includes(item.fields.FlyerScope))){
     const version=await apps(context.env,{action:'admin.discovery.import',phase:'capabilities',items:[]});
     if(!version.series)throw Error('Install the recurring event update and run Set up recurring events in the Index before importing this selection.');
   }
   for(const requested of body.items) {
-    const row=byId.get(requested.id);
-    if(!row||row.version!==requested.version) {results.push({id:requested.id,error:'This proposal changed. Reload it before importing.'});continue;}
-    if(['ready','imported','existing'].includes(row.status)){results.push({id:row.id,...JSON.parse(row.result),version:row.version,needsPublish:row.status==='ready'});continue;}
-    if(row.decision!=='INCLUDE'){results.push({id:row.id,error:'Choose Include and save the proposal first.'});continue;}
-    const saved=JSON.parse(row.result);
-    if(phase==='sheet'&&row.status==='accepted'){results.push({id:row.id,...saved,version:row.version,needsCalendar:true});continue;}
-    if(phase==='calendar'&&!saved.sheetSaved&&!saved.prepared){results.push({id:row.id,error:'Save this proposal to Events before creating its Calendar entry.'});continue;}
-    claims.push(db.prepare(`UPDATE discovery_items SET status='importing',lease=?,lease_until=?,error='',updated_at=?
-      WHERE id=? AND version=? AND decision='INCLUDE' AND (status IN ('pending','failed','accepted') OR (status='importing' AND lease_until<?))`)
-      .bind(token,lease,stamp,row.id,row.version,Date.now()));
-    candidates.push(row);
+    const review=byId.get(requested.id), item=review?.item;
+    if(!item){results.push({id:requested.id,error:'This selection changed. Reload it before importing.'});continue;}
+    const saved=item.result;
+    if(['ready','imported','existing'].includes(item.status)){results.push({id:item.id,...saved,version:item.version,needsPublish:item.status==='ready'});continue;}
+    if(phase==='sheet'&&item.status==='accepted'){results.push({id:item.id,...saved,version:item.version,needsCalendar:true});continue;}
+    if(phase==='calendar'&&!saved.sheetSaved&&!saved.prepared){results.push({id:item.id,error:'Save this proposal to Events before creating its Calendar entry.'});continue;}
+    if(review.rows.some(r=>!['pending','failed','accepted','importing'].includes(r.status))){
+      results.push({id:item.id,error:'Review in progress. Refresh before retrying.'});continue;
+    }
+    claims.push(db.prepare(`UPDATE discovery_items SET status='importing',lease=?,lease_until=?,error='',updated_at=?,
+      edits=CASE WHEN ? THEN json_set(edits,'$.reviewId',?) ELSE edits END WHERE ${versionsSQL}
+      AND NOT EXISTS (SELECT 1 FROM discovery_items WHERE id IN (SELECT key FROM json_each(?)) AND decision<>'INCLUDE')`)
+      .bind(token,lease,stamp,requested.related?.length?1:0,item.id,review.versions,review.versions,Date.now(),review.versions));
+    candidates.push(review);
   }
   if(claims.length){
     const reserved=await db.batch(claims);
     reserved.forEach((result,index)=>{
-      const row=candidates[index];
-      if(result.meta.changes)claimed.push(record(row));
-      else results.push({id:row.id,error:'This proposal is already processing. Refresh to check its result.'});
+      const {item,rows}=candidates[index];
+      if(result.meta.changes===rows.length)claimed.push(item);
+      else results.push({id:item.id,error:'This proposal is already processing or changed. Refresh to check its result.'});
     });
   }
   if(!claimed.length)return {results};
@@ -91,7 +91,7 @@ async function importSelected(context,db,body) {
     }
     const state=result.error?'failed':result.alreadyPublished?'existing':result.needsCalendar?'accepted':'ready';
     updates.push(db.prepare(`UPDATE discovery_items SET status=?,result=?,error=?,lease=NULL,lease_until=0,version=version+1,updated_at=?
-      WHERE id=? AND lease=?`).bind(state,JSON.stringify(result),result.error||'',now(),item.id,token));
+      WHERE id IN (SELECT key FROM json_each(?)) AND lease=?`).bind(state,JSON.stringify(result),result.error||'',now(),byId.get(item.id).versions,token));
     confirmed.push({...result,version:item.version+1,needsPublish:state==='ready'});
   }
   const saved=await db.batch(updates);
@@ -101,7 +101,7 @@ async function importSelected(context,db,body) {
 // Keep membership stable even if the next request selects a subset or another tab overlaps.
 async function publish(context,db,body,upstream=apps) {
   if(!Array.isArray(body.ids)||!body.ids.length||body.ids.length>5000||body.ids.some(id=>!/^[a-f0-9]{64}$/.test(id)))throw new Error('Choose completed imports to publish.');
-  const ids=JSON.stringify([...new Set(body.ids)]), within='id IN (SELECT value FROM json_each(?))';
+  const ids=JSON.stringify([...new Set(body.ids)]), within=reviewUnitSQL+' IN (SELECT value FROM json_each(?))';
   await db.prepare(`UPDATE discovery_items SET result=json_set(result,'$.publicationId',?,'$.publicationStep',0)
     WHERE status='ready' AND ${within} AND json_extract(result,'$.publicationId') IS NULL`).bind(crypto.randomUUID(),ids).run();
   let published=0,publication;
@@ -157,7 +157,7 @@ export async function discoveryRequest(context,isTask=false) {
     else if(action==='bootstrap') result=await bootstrap(db,isTask);
     else if(action==='items') {
       const extra=!isTask&&body.withCounts;
-      const [page,counts,run]=await Promise.all([listItems(db,body),extra?reviewCounts(db):null,
+      const [page,counts,run]=await Promise.all([listItems(db,{...body,groupCorrections:!isTask&&body.groupCorrections===true}),extra?reviewCounts(db):null,
         extra?db.prepare('SELECT id,updated_at FROM discovery_runs ORDER BY updated_at DESC LIMIT 1').first():null]);
       result={...page,...(counts?{counts,runRevision:run?[run.id,run.updated_at].join('|'):''}:{})};
     }
@@ -174,8 +174,7 @@ export async function discoveryRequest(context,isTask=false) {
         result={phased:false,batchSize:5,optionalFlyer:false,notice:'Install the updated DiscoveryInbox.gs to enable batched imports and events without flyers. Using the current importer for this selection.'};
       }
     }
-    else if(action==='selected'&&!isTask)result={items:(await db.prepare(`SELECT id,version FROM discovery_items WHERE decision='INCLUDE'
-      AND ${reviewScopeSQL} AND status NOT IN ('imported','existing') ORDER BY ${discoveryOrderSQL()}`).bind(today()).all()).results};
+    else if(action==='selected'&&!isTask)result={items:await selectedReviews(db)};
     else if(action==='import'&&!isTask)result=await importSelected(context,db,body);
     else if(action==='publish'&&!isTask)result=await publish(context,db,body);
     else if(action==='listings'&&!isTask) {
@@ -200,7 +199,7 @@ export async function discoveryRequest(context,isTask=false) {
           JOIN discovery_aliases a ON a.alias=d.alias WHERE a.item_id=discovery_items.id
           AND (d.kind=discovery_items.kind OR d.decision IN ('WAIT','EXCLUDE'))
           AND (discovery_items.kind='event' OR d.item_id=discovery_items.id OR d.decision IN ('WAIT','EXCLUDE'))
-          ORDER BY d.updated_at DESC LIMIT 1),version=version+1,updated_at=? WHERE status IN ('pending','failed')
+          ORDER BY d.updated_at DESC LIMIT 1),version=version+1,updated_at=? WHERE status IN ('pending','failed') AND json_extract(edits,'$.reviewId') IS NULL
           AND NOT COALESCE(json_extract(result,'$.sheetSaved'),0)
           AND EXISTS(SELECT 1 FROM discovery_decisions d JOIN discovery_aliases a ON a.alias=d.alias
             WHERE a.item_id=discovery_items.id AND d.updated_at>discovery_items.updated_at)` ).bind(now()).run();

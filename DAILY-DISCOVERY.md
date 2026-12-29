@@ -230,12 +230,20 @@ or schedule (temporary calendar or roundup). Prefer event over series over sched
 Do not replace a more specific design with a generic one. A later individual poster
 always merits a comparison, including when the saved artwork is a legacy schedule.
 
-For EVERY distinct official design, even with unchanged text, use outcome distinct
-and correctionIndex pointing to its own flyer-only correction for that EventID.
-Attach one verified visual via flyers with that correctionIndex. Keep changes to
-other facts on a separate proposal. Skip previously reviewed designs. For a pending
-edition reuse its candidate identity and attach each verified design by candidateIndex.
-The owner chooses the artwork. Keeping one design dismisses just that alternative.
+Group factual changes and artwork for the same occurrence in one correction.
+For each distinct official design, even when the text is unchanged, use outcome
+`distinct`. Point `correctionIndex` to the correction for that EventID. Attach
+each verified visual through `flyers` using the same index. Write a single review
+note explaining what changed. Skip previously reviewed designs. Preserve the
+source links when a different post adds information. For a pending new event,
+reuse its candidate identity and attach each verified design by candidateIndex.
+
+Admin presents one editable card per EventID across sources and runs. The
+current flyer appears first under the source links, followed by selectable
+alternatives. The owner may keep the current design and approve other fields.
+Each visual retains its own storage receipt. Count corrections by distinct
+EventID using `metrics.correctionCards`, regardless of the number of receipts.
+Never combine different occurrences by title, venue, date, post or series alone.
 
 Propose a series only for explicit schedules with a confirmed first date and hours.
 Add candidate.seriesEvidence (quoted schedule and source) and candidate.seriesPlan,
