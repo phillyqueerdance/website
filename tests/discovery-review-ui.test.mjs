@@ -319,3 +319,51 @@ test('flyer-only controls select the design, then allow deciding later or keepin
   assert.equal(h.state.records[0].fields.ArtworkDecision,'keep');
   assert.equal(h.requests.some(b=>b.action==='import'),false);
 });
+
+test('the gallery, current flyer and field controls share one saved review and never approve other fields',async()=>{
+  const old='https://example.org/old.jpg',a='https://example.org/a.jpg',b='https://example.org/b.jpg';
+  const members=['a','b','c'].map(id=>({id:id.repeat(64),version:1}));
+  const item=correction({changes:{description:'New host',flyer:a},selectedFields:['description'],members,
+    sources:['https://www.instagram.com/p/TestPost/','https://www.instagram.com/p/SecondPost/'],
+    flyerChoices:[{url:a,kind:'event',id:'first'},{url:b,kind:'schedule',id:'second'}],
+    alternatives:{description:['New host','Different copy']},baseline:{...current,seriesId:'S'}});
+  const h=setup([item],{series:true,listings:[{...current,seriesId:'S',fields:{...current.fields,flyer:old}}]});
+  await h.settle();
+  assert.equal(h.requests.find(r=>r.action==='items').groupCorrections,true);
+  const media=h.find(n=>n.className==='apify-media')[0];
+  const previews=()=>h.walk(media).filter(n=>n.tagName==='IMG').map(n=>new URL(n.src,'https://test.example').searchParams.get('url'));
+  assert.deepEqual(previews(),[old,a,b]);assert.equal(h.find(n=>n.className==='apify-card').length,1);
+  const choose=async label=>{await (h.field(label+' · A night together')||h.button(label)).emit('click');await h.settle();};
+  await choose('Use flyer 2');
+  assert.equal(h.field('Proposed Flyer · A night together').value,b);
+  assert.equal(h.field('Apply Flyer · A night together').checked,true);
+  assert.equal(h.find(e=>e.className==='series-scope')[0].hidden,true);
+  const sent=h.requests.filter(r=>r.action==='save').at(-1);
+  assert.deepEqual(sent.members,members);assert.equal(sent.changes.flyer,b);
+  assert.equal(sent.decision,'WAIT');assert.deepEqual(sent.selectedFields,['description','flyer']);
+  await choose('Include');await choose('Use flyer 1');
+  assert.equal(h.find(e=>e.className==='series-scope')[0].hidden,false);
+  assert.equal(h.state.records[0].changes.flyer,a);
+  await choose('Keep current flyer');
+  assert.deepEqual(h.state.records[0].selectedFields,['description']);
+  assert.equal(h.state.records[0].decision,'INCLUDE');
+  assert.equal(h.field('Apply Flyer · A night together').checked,false);
+  assert.equal(h.field('Apply Description · A night together').checked,true);
+  assert.equal(h.requests.some(r=>r.action==='import'),false);
+});
+
+test('multiple pending event flyers remain selectable without changing the event decision',async()=>{
+  const first={id:'first',kind:'event',url:'https://example.org/first'};
+  const second={id:'second',kind:'series',url:'https://example.org/second'};
+  const item=candidate();Object.assign(item.fields,{Flyer_URL:first.url,FlyerKind:first.kind,FlyerDesign:first.id,FlyerOptions:JSON.stringify([second])});
+  const h=setup([item],{series:true});await h.settle();
+  const choices=()=>h.find(n=>n.className==='discovery-flyer-choice');
+  assert.equal(choices().length,2);
+  await choices()[1].emit('click');await h.settle();
+  assert.equal(h.state.records[0].fields.Flyer_URL,second.url);
+  assert.equal(h.state.records[0].decision,'WAIT');
+  assert.equal(choices()[1].attributes['aria-pressed'],'true');
+  await choices()[0].emit('click');await h.settle();
+  assert.equal(h.state.records[0].fields.Flyer_URL,first.url);
+  assert.equal(h.state.records[0].decision,'WAIT');
+});

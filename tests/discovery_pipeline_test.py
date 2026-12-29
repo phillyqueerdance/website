@@ -286,6 +286,41 @@ class DiscoveryPipelineTest(unittest.TestCase):
         pipeline.finish(review)
         self.assertFalse(endpoint.posts)
 
+    def test_one_correction_index_preserves_distinct_gallery_receipts_and_copy(self):
+        endpoint = FakeEndpoint()
+        def call(action, body):
+            if action == 'match':
+                return {**endpoint(action, body), 'events': [{'eventId': 'TEST', 'fields': {'flyer': 'original'}}]}
+            if action == 'flyers':
+                return {'flyers': [{'id': x['id'], 'url': 'https://drive.google.com/uc?id=' + x['id']} for x in body['items']]}
+            return endpoint(action, body)
+        pipeline = Pipeline({}, self.directory, 'gallery', call).load()
+        visuals, assets = [], []
+        for name in ('first', 'second'):
+            path = self.directory / name
+            path.write_bytes(name.encode())
+            visual = {'visualId': name, 'path': str(path), 'kind': 'image', 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+            visuals.append(visual)
+            assets.append({'postKey': 'ig:Test', 'assetKey': name, 'kind': 'image', 'status':'downloaded', 'images': [visual],
+                           'sourceUrl': 'https://www.instagram.com/p/Test/', 'url': 'https://example.org/' + name})
+        pipeline.data = {'inputs': {'posts': [{'key': 'ig:Test', 'isPublicEvidence': True}]}, 'venues': {},
+                         'media': {'assets': assets, 'visuals': visuals, 'contactSheets': []}}
+        review = {'corrections': [{'date': '2099-12-20', 'title': 'Same night', 'eventId': 'TEST',
+                                    'changes': {'description': 'A host was added.'}}],
+                  'postReviews': [{'key': 'ig:Test', 'captionReviewed': True, 'flyerOutcome': 'saved',
+                                   'fullResolutionVisuals': ['first', 'second']}],
+                  'artworkChecks': [{'key': 'ig:Test', 'eventId': 'TEST', 'outcome': 'distinct', 'current': 'original', 'correctionIndex': 0}],
+                  'flyers': [{'visualId': key, 'verified': True, 'kind': 'event', 'correctionIndex': 0} for key in ('first','second')]}
+        result = pipeline.finish(review)
+        self.assertEqual(result['metrics']['correctionCards'], 1)
+        self.assertEqual(result['metrics']['flyersPreserved'], 2)
+        art = {i['fields']['FlyerDesign']: i for i in endpoint.items.values() if 'flyer' in i['changes']}
+        self.assertEqual(set(art), {'first', 'second'})
+        for name, item in art.items():
+            self.assertEqual(item['fields']['RawFlyerURL'], 'https://example.org/' + name)
+            self.assertEqual(item['changes']['flyer'], 'https://drive.google.com/uc?id=' + item['discovery']['id'])
+        self.assertEqual([i['changes'] for i in endpoint.items.values() if 'description' in i['changes']], [{'description':'A host was added.'}])
+
     def test_lost_delivery_response_retries_without_import_or_rescreening(self):
         endpoint = FakeEndpoint(); pipeline = Pipeline({}, self.directory, 'test', endpoint).load()
         image = self.image(); visual = describe_image({'path': str(image), 'kind': 'image'}); visual['visualId'] = 'visual-test'

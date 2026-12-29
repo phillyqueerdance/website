@@ -144,3 +144,33 @@ test('recurring candidates require evidence, support blank guest lists and flag 
   assert.equal(items[0].fields.Lineup_Raw,'');assert.match(items[0].fields.MatchWarning,/QDP-A/);
   assert.equal(JSON.parse(items[0].fields.SeriesPlan).rule,'weekly');
 });
+test('one correction can contain the facts and every verified design without staging rejected artwork again',async()=>{
+  const db=sqliteD1(),eventId='SAME',date='2099-04-30';
+  const review={corrections:[{eventId,date,title:'Same night',source_url:'https://www.instagram.com/p/Same/',changes:{description:'Host added'}}],
+    flyers:['first','second'].map(visualId=>({visualId,verified:true,kind:'event',correctionIndex:0}))};
+  const snapshot={events:[{eventId,fields:{flyer:'https://example.org/current'}}],items:[]};
+  const {items}=await pipelinePayload(review,snapshot);
+  const designs=items.filter(i=>i.fields.FlyerDesign);
+  assert.equal(designs.length,2);
+  for(const i of designs)i.changes.flyer=i.fields.Flyer_URL='https://example.org/'+i.fields.FlyerDesign;
+  await stage(db,items);
+  const page=await listItems(db,{groupCorrections:true});
+  assert.equal(page.total,1);assert.equal(page.items[0].changes.description,'Host added');
+  assert.equal(page.items[0].flyerChoices.length,2);
+  snapshot.items=[{id:designs[0].discovery.id,decision:'EXCLUDE'}];
+  const retry=await pipelinePayload(review,snapshot);
+  assert.deepEqual(retry.items.filter(i=>i.fields.FlyerDesign).map(i=>i.fields.FlyerDesign),['second']);
+  assert.equal(retry.items.filter(i=>i.changes.description==='Host added').length,1);
+});
+test('a pending event keeps the original flyer available after changing designs and later collection',async()=>{
+  const db=sqliteD1(),date='2099-01-02',fields={'Title (internal)':'Test event',StartDate:date,Flyer_URL:'https://example.org/first',
+    FlyerKind:'event',FlyerDesign:'A',FlyerOptions:JSON.stringify([{id:'B',url:'https://example.org/second',kind:'series'}])};
+  const {ids:[id]}=await stage(db,[{fields}]);
+  await saveItem(db,{id,version:1,decision:'WAIT',fields:{Flyer_URL:'https://example.org/second',FlyerKind:'series',FlyerDesign:'B'}});
+  const view=async()=> (await listItems(db,{groupCorrections:true})).items[0];
+  assert.ok(JSON.parse((await view()).fields.FlyerOptions).some(o=>o.id==='A'));
+  await stage(db,[{fields:{...fields,FlyerDesign:'C',Flyer_URL:'https://example.org/third'}}]);
+  const updated=await view();
+  assert.equal(updated.fields.FlyerDesign,'B');
+  assert.deepEqual(JSON.parse(updated.fields.FlyerOptions).map(x=>x.id).sort(),['A','B','C']);
+});

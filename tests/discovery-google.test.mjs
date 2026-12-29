@@ -210,3 +210,19 @@ test('targeted listing comparisons read only requested rows and Calendar IDs, re
  assert.deepEqual(Array.from(out.events,e=>e.eventId),['ID2','ID3']);assert.deepEqual(gets,['cal2','cal3']);
  assert.equal(f.calls.lists,0);assert.deepEqual(reads,[[1,1,1,headers.length],[2,1,5,1],[3,1,2,headers.length]]);
 });
+test('the installed importer accepts one checked flyer plus description and one retry without creating another event',()=>{
+  const f=fixture();f.context.qdpInboxImport_([proposal('a')]);
+  const before=f.context.qdpInboxEvent_(f.table(),f.rows[0],f.calendar);
+  const url='https://drive.google.com/uc?export=view&id=test-alternative';
+  f.context.qdpInboxFlyer_=(_,fields)=>{assert.equal(fields.Flyer_URL,url);return {url};};
+  const edit={id:'e'.repeat(64),kind:'correction',eventId:before.eventId,baseline:before,fields:{Flyer_URL:url,FlyerKind:'event'},
+    changes:{description:'The host performs burlesque.',flyer:url}};
+  const run=phase=>f.context.qdpInboxImport_([structuredClone(edit)],phase).results[0];
+  assert.equal(run('sheet').prepared,true);
+  assert.equal(run('calendar').calendarCreated,true);
+  assert.equal(run('calendar').recovered,true);
+  assert.equal(f.rows.length,1);assert.equal(f.calls.inserts,1);assert.equal(f.calls.patches,1);
+  assert.equal(f.rows[0][f.c.flyer],url);
+  assert.equal(f.rows[0][f.c.description],edit.changes.description);
+  assert.equal(f.calendar.get(before.calendarId).description,edit.changes.description);
+});

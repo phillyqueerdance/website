@@ -159,3 +159,135 @@ test('an overlapping tab and a dropped publish reply resume the same batch at th
   assert.deepEqual(counts,[1,1,1,1]);
   assert.equal((await call('publish',{ids})).published,0);
 });
+
+const night=(changes,extra={})=>({kind:'correction',eventId:'NIGHT-1',date:'2099-12-19',
+  fields:{'Title (internal)':'One night',StartDate:'2099-12-19',Instagram_URL:'https://www.instagram.com/p/SamePost/'},
+  baseline:{eventId:'NIGHT-1',fields:{description:'Old copy',flyer:'https://example.org/current'}},changes,...extra});
+const poster=(id,kind='event')=>{
+  const url='https://drive.google.com/uc?export=view&id='+id;
+  return night({flyer:url},{fields:{...night({}).fields,FlyerKind:kind,FlyerDesign:id,Flyer_URL:url},note:'Poster '+id});
+};
+test('one review per EventID before pagination and search, with independent old selections',async()=>{
+  const db=sqliteD1(),a=poster('first'),b=poster('second','series');
+  const {ids:[id]}=await stage(db,[a]);
+  await saveItem(db,{id,version:1,decision:'INCLUDE',selectedFields:['flyer'],baseline:a.baseline});
+  await stage(db,[night({description:'A new host'},{sourceUrl:'https://www.instagram.com/p/OtherPost/'}),b,
+    night({lineup:'Separate night'},{eventId:'NIGHT-2'}),candidate()]);
+  const call=ownerApi(db,()=>assert.fail('Read only'));
+  const pages=await Promise.all([0,1,2].map(offset=>call('items',{offset,limit:1,groupCorrections:true})));
+  assert.deepEqual(pages.map(p=>p.total),[3,3,3]);
+  const combined=pages.flatMap(p=>p.items).find(x=>x.eventId==='NIGHT-1');
+  assert.equal(combined.members.length,3);
+  assert.deepEqual(combined.selectedFields,['flyer']);
+  assert.equal(combined.decision,'INCLUDE');assert.equal(combined.changes.flyer,a.changes.flyer);
+  assert.equal(combined.changes.description,'A new host');
+  assert.equal(combined.flyerChoices.length,2);assert.equal(combined.sources.length,2);
+  const match=await call('items',{query:'A new host',groupCorrections:true});
+  assert.equal(match.total,1);assert.equal(match.items[0].flyerChoices.length,2);
+  assert.equal((await listItems(db)).items.length,5,'the discovery job still sees individual sources');
+  assert.equal(db._sql.prepare('SELECT count(*) n FROM discovery_items WHERE version>1').get().n,1);
+});
+
+const saveCard=(call,item,body={})=>call('save',{id:item.id,version:item.version,members:item.members,decision:item.decision,
+  selectedFields:item.selectedFields,patch:true,...body});
+test('one combined approval persists the chosen art, submits only checked changes and publishes once',async()=>{
+  const db=sqliteD1(),a=poster('first'),b=poster('second','series'),requests=[];
+  await stage(db,[a,night({description:'Host',lineup:'Original DJ'}),b]);
+  const call=ownerApi(db,async(_,body)=>{
+    requests.push(body);
+    if(body.action==='admin.discovery.publish')return {ok:'yes',publishedAt:'done'};
+    return {ok:'yes',results:body.items.map(i=>({id:i.id,prepared:true,needsCalendar:body.phase==='sheet',calendarCreated:body.phase==='calendar'}))};
+  });
+  const get=async()=> (await call('items',{groupCorrections:true})).items[0];
+  const initial=await get(), first=await saveCard(call,initial,{changes:{flyer:b.changes.flyer,description:'Owner copy'},selectedFields:['description','flyer']});
+  assert.equal(first.status,200,first.error);
+  const included=await saveCard(call,first.item,{decision:'INCLUDE',baseline:a.baseline});
+  assert.equal(included.status,200,included.error);
+  assert.equal(included.counts.selected,1);assert.equal(included.counts.total,1);
+  const saved=await get();
+  assert.equal(saved.changes.flyer,b.changes.flyer);assert.equal(saved.flyerChoices.length,2);
+  assert.deepEqual(saved.selectedFields,['description','flyer']);assert.equal(saved.changes.description,'Owner copy');
+  const {items}=await call('selected');assert.equal(items.length,1);
+  const sheet=await call('import',{items,phase:'sheet'});assert.equal(sheet.results.length,1);assert.equal(sheet.results[0].needsCalendar,true);
+  assert.equal((await get()).status,'accepted');
+  const calendar=await call('import',{items:(await call('selected')).items,phase:'calendar'});
+  assert.equal(calendar.results[0].needsPublish,true);
+  const last=requests.at(-1);
+  assert.equal(last.items.length,1);
+  assert.deepEqual(last.items[0].changes,{description:'Owner copy',flyer:b.changes.flyer});
+  assert.equal(last.items[0].fields.Flyer_URL,b.changes.flyer);
+  assert.equal(last.items[0].fields.FlyerKind,'series');
+  assert.equal(last.items[0].fields.FlyerDesign,'second');
+  await call('publish',{ids:[saved.id]});
+  assert.equal(requests.filter(b=>b.action==='admin.discovery.publish').length,1);
+  assert.equal(await get(),undefined);
+  assert.equal((await call('items',{view:'imported',groupCorrections:true})).total,1);
+  assert.equal((await listItems(db,{view:'imported'})).total,3);
+});
+test('stale grouped saves cannot overwrite an existing decision or drop a new option',async()=>{
+  const db=sqliteD1(),call=ownerApi(db,()=>assert.fail('No upstream writes'));
+  await stage(db,[poster('first'),night({description:'New copy'})]);
+  const get=async(view='all')=>(await call('items',{groupCorrections:true,view})).items[0];
+  const stale=await get();
+  await stage(db,[poster('second')]);
+  assert.equal((await saveCard(call,stale,{decision:'EXCLUDE'})).status,400);
+  assert.equal((await get()).flyerChoices.length,2);
+  const active=await get();
+  const both=await Promise.all([saveCard(call,active,{decision:'WAIT'}),saveCard(call,active,{decision:'EXCLUDE'})]);
+  assert.deepEqual(both.map(r=>r.status).sort(),[200,400]);
+  const selected=both.find(r=>r.status===200).item;
+  assert.equal((await listItems(db,{view:selected.decision==='WAIT'?'all':'excluded'})).total,3);
+  const dismissed=await saveCard(call,selected,{decision:'EXCLUDE'});assert.equal(dismissed.status,200);
+  assert.equal(await get(),undefined);
+  const hidden=await get('excluded');assert.equal(hidden.members.length,3);
+  assert.equal((await saveCard(call,hidden,{decision:'WAIT'})).status,200);
+  assert.equal((await get()).decision,'WAIT');
+  assert.equal(db._sql.prepare("SELECT COUNT(*) n FROM discovery_decisions WHERE decision='WAIT'").get().n,3);
+});
+test('untouched legacy approvals use one import for approved fields, leaving new evidence pending',async()=>{
+  const db=sqliteD1(),a=poster('first'),text=night({description:'New host'}),requests=[];
+  await stage(db,[a,text]);
+  for(const i of (await listItems(db)).items)await saveItem(db,{id:i.id,version:i.version,decision:'INCLUDE',selectedFields:Object.keys(i.changes),baseline:i.baseline});
+  await stage(db,[poster('later')]);
+  const call=ownerApi(db,async(_,body)=>{
+    requests.push(body);
+    if(body.action==='admin.discovery.publish')return {ok:'yes',publishedAt:'done'};
+    return {ok:'yes',results:body.items.map(i=>({id:i.id,prepared:true,needsCalendar:body.phase==='sheet',calendarCreated:body.phase==='calendar'}))};
+  });
+  const {items}=await call('selected');assert.equal(items.length,1);assert.equal(items[0].related.length,1);
+  const first=await call('import',{phase:'sheet',items});
+  assert.equal(first.results[0].needsCalendar,true);
+  const next=await call('selected');assert.equal(next.items.length,1);assert.equal(next.items[0].id,items[0].id);
+  const final=await call('import',{phase:'calendar',items:next.items});
+  assert.equal(final.results[0].needsPublish,true);
+  assert.equal(requests[1].items.length,1);
+  assert.deepEqual(requests[1].items[0].changes,{flyer:a.changes.flyer,description:'New host'});
+  await call('publish',{ids:items.map(i=>i.id)});
+  assert.deepEqual((await listItems(db)).items.map(i=>i.fields.FlyerDesign),['later']);
+});
+test('a grouped card can keep its flyer, recover from a stale listing and publish the approved text only',async()=>{
+  const db=sqliteD1(),a=poster('first'),b=poster('next'),calls=[];
+  await stage(db,[a,b,night({description:'New copy'}),night({description:'Alternate copy'})]);
+  let stale=true;
+  const call=ownerApi(db,async(_,body)=>{
+    calls.push(body);
+    if(body.action==='admin.discovery.publish')return {ok:'yes',publishedAt:'done'};
+    return {ok:'yes',results:body.items.map(i=>body.phase==='sheet'?{id:i.id,prepared:true,needsCalendar:true}:
+      stale?{id:i.id,error:'The listing changed since review.'}:{id:i.id,needsCalendar:false,calendarCreated:true,sheetSaved:true})};
+  });
+  const get=async()=> (await call('items',{groupCorrections:true})).items[0];
+  const card=await get();
+  assert.deepEqual(card.alternatives.description.sort(),['Alternate copy','New copy']);
+  const chosen=await saveCard(call,card,{decision:'INCLUDE',selectedFields:['description'],changes:{description:'Alternate copy'},baseline:a.baseline});
+  assert.equal(chosen.counts.selected,1);
+  const run=async phase=>call('import',{phase,items:(await call('selected')).items});
+  await run('sheet');const error=await run('calendar');
+  assert.match(error.results[0].error,/changed/);
+  const failed=await get();assert.equal(failed.members.length,4);
+  stale=false;
+  const updated=await saveCard(call,failed,{decision:'INCLUDE',baseline:{...a.baseline,revision:'fresh'}});
+  assert.equal(updated.status,200,updated.error);
+  await run('sheet');const done=await run('calendar');assert.equal(done.results[0].needsPublish,true);
+  assert.deepEqual(calls.at(-1).items[0].changes,{description:'Alternate copy'});
+  assert.equal(calls.at(-1).items[0].baseline.revision,'fresh');
+});

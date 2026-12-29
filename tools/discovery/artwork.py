@@ -52,7 +52,7 @@ def compare_sources(snapshot, directory, metrics):
 
 def validate_comparisons(review,snapshot):
     # Keep no-change sightings in the matching input too. A new design requires
-    # a verified original and its own edition-specific correction.
+    # a verified original linked to the matching event.
     checks=review.get('artworkChecks',[])
     events={str(e['eventId']).upper():e for e in snapshot['events']}
     keys={post['key'] for post in review.get('postReviews',[])}
@@ -70,7 +70,7 @@ def validate_comparisons(review,snapshot):
             i=check.get('correctionIndex')
             if not isinstance(i,int) or not 0<=i<len(proposals) or str(proposals[i].get('eventId','')).upper()!=eid or not any(
                     f.get('correctionIndex')==i and f.get('verified') is True for f in review.get('flyers',[])):
-                raise ValueError('A distinct design requires its own verified flyer correction for '+eid+'.')
+                raise ValueError('A distinct design requires verified artwork linked to the correction for '+eid+'.')
         completed.add((check['key'],eid))
     required={(fact['key'],str(m['id']).upper()) for i,fact in enumerate(review.get('editionFacts',[]))
               for comparison in snapshot['comparisons'] if comparison.get('factKey')==len(review.get('candidates',[]))+len(proposals)+i
