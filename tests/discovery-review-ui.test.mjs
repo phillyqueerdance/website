@@ -267,15 +267,21 @@ test('event times and correction times display only local hours and minutes with
   const h = setup([lead, correction({id:'b'.repeat(64), changes:{start:'2099-12-20T03:15:57.000Z',end:'2099-12-20T02:30:12'}})]);
   await h.settle();
   for (const [label, value] of [['Start time','21:04'],['End time','01:06'],
-    ['Proposed Start time','2099-12-19T22:15'],['Proposed End time','2099-12-20T02:30']]) {
+    ['Proposed Start time','22:15'],['Proposed End time','02:30']]) {
     const input = h.field(label + ' · A night together');
-    assert.equal(input.step, '60');
+    assert.equal(input.tagName,'SELECT');
+    await input.emit('focus');
+    assert.ok(input.options.length>=289);
+    assert.ok(input.options.some(o=>o.value===value));
+    assert.ok(input.options.every(o=>!o.value||o.value===value||Number(o.value.slice(-2))%5===0));
     assert.equal(input.value, value);
   }
   assert.equal(h.requests.some(r => r.action === 'save'), false);
+  assert.equal(h.field('Proposed Start date · A night together').value,'2099-12-19');
+  assert.equal(h.field('Proposed End date · A night together').value,'2099-12-20');
   const start = h.field('Start time · A night together');
-  start.value = '22:19'; await start.emit('input'); await start.emit('change'); await h.settle();
-  assert.deepEqual(h.requests.find(r => r.action === 'save').fields, {StartTime:'22:19'});
+  start.value = '22:20'; await start.emit('input'); await start.emit('change'); await h.settle();
+  assert.deepEqual(h.requests.find(r => r.action === 'save').fields, {StartTime:'22:20'});
 });
 
 test('leaving a field to click a decision includes the edit in one request', async () => {
@@ -366,4 +372,23 @@ test('multiple pending event flyers remain selectable without changing the event
   await choices()[0].emit('click');await h.settle();
   assert.equal(h.state.records[0].fields.Flyer_URL,first.url);
   assert.equal(h.state.records[0].decision,'WAIT');
+});
+
+test('one temporary schedule can be previewed, declined and re-enabled without excluding the event',async()=>{
+  const item=candidate();Object.assign(item.fields,{RawFlyerURL:'https://example.org/vals.jpg',FlyerKind:'schedule'});
+  const h=setup([item],{series:true});await h.settle();
+  assert.equal(h.find(e=>e.tagName==='IMG').length,1);
+  await h.button('Use no flyer').emit('click');await h.settle();
+  assert.equal(h.state.records[0].fields.ArtworkDecision,'none');assert.equal(h.state.records[0].decision,'WAIT');
+  await h.find(e=>e.className==='discovery-flyer-choice')[0].emit('click');await h.settle();
+  assert.equal(h.state.records[0].fields.ArtworkDecision,'use');
+});
+test('recurrence choices spell out the ordinal and update when the first date changes',async()=>{
+  const item=candidate();item.fields.StartDate='2027-01-16';
+  const h=setup([item],{series:true});await h.settle();
+  const root=h.find(e=>e.className.includes('series-box'))[0];
+  const rule=h.walk(root).find(e=>e.tagName==='SELECT');
+  assert.match(rule.textContent,/Monthly on the third Saturday/);assert.match(rule.textContent,/Weekly on Saturday/);
+  rule.value='nth';await root.emit('change');await h.settle();
+  assert.match(root.textContent,/Feb 20, 2027/);
 });

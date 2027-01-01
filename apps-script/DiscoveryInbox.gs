@@ -1,6 +1,6 @@
 /**
- * QDP Discovery Review v7.5.0. Uses ArchiveReview.gs for event fields.
- * Replace this file, install Core.gs, RecurringEvents.gs and Imports.gs v7.5.0, and update the EXISTING web-app
+ * QDP Discovery Review v7.5.1. Uses ArchiveReview.gs for event fields.
+ * Replace this file and RecurringEvents.gs. Keep Core.gs and Imports.gs v7.5.0. Update the EXISTING web-app
  * deployment. Uses the installed Imports.gs, scraper.gs and PublicData.gs.
  * No triggers, new permissions, or sync queue are installed by this file.
  */
@@ -19,7 +19,7 @@ function qdpInboxAdmin_(body) {
   if (body.action === 'admin.discovery.snapshot') return body.mode === 'listings' ? qdpInboxListings_(body.eventIds) : qdpInboxSnapshot_(body);
   if (body.action === 'admin.discovery.flyers') return qdpInboxFlyers_(body.items);
   if (body.action === 'admin.discovery.import') {
-    if (body.phase === 'capabilities') return {importVersion: 2, batchSize: 20, optionalFlyer: true, optionalDetails: true, series: typeof qrsReady_ === "function" && qrsReady_(qviEventTable_(false).headers)};
+    if (body.phase === 'capabilities') return {importVersion: 2, batchSize: 20, optionalFlyer: true, optionalDetails: true, calendarPatterns: typeof qrsOccurs_ === 'function', series: typeof qrsReady_ === "function" && qrsReady_(qviEventTable_(false).headers)};
     return qdpInboxImport_(body.items, body.phase);
   }
   if (body.action === 'admin.discovery.publish') {
@@ -156,7 +156,7 @@ function qdpInboxSnapshot_(body) {
   const events = table.rows.map(row => qdpInboxEvent_(table, row, calendar)).filter(event => event.eventId);
   const intake = ss_().getSheetByName('Apify Import');
   const staged = intake ? qviTable_(intake) : {rows: [], index: {}};
-  const snapshot = {inboxVersion: 1, discoveryVersion: '7.5.0', frameUploadVersion: 1, imageUploadVersion: 1, readAt: nowISO(), window: bounds, events,
+  const snapshot = {inboxVersion: 1, discoveryVersion: '7.5.1', frameUploadVersion: 1, imageUploadVersion: 1, readAt: nowISO(), window: bounds, events,
     calendar: [...calendar.values()].map(event => ({id: event.id, title: event.summary || '', location: event.location || '',
       start: event.start, end: event.end, updatedAt: event.updated, description: stripAllQdpMetadata_(event.description || '')})),
     legacyDecisions: qdpDiscoveryTable_(false).records,
@@ -273,32 +273,56 @@ function qdpInboxReconcileCalendarDrafts_() {
   });
 }
 
+function qdpInboxThrottled_(code, error) {
+  if (code === 429) return true;
+  if (code !== 403) return false;
+  const reasons = (error?.errors || []).map(entry => entry.reason).filter(Boolean);
+  return reasons.length ? reasons.some(reason => /^(user)?rateLimitExceeded$/i.test(reason))
+    : /^(user )?rate limit exceeded\.?$/i.test(String(error?.message || '').trim());
+}
+
 function qdpInboxCreateCalendarBatch_(bodies) {
-  const results = [], url = 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(CONFIG.CALENDAR_ID) + '/events?sendUpdates=none';
-  if (!bodies.length) return results;
-  const authorization = 'Bearer ' + ScriptApp.getOAuthToken();
-  // Parallel groups of ten avoid a read-before-insert round trip per event.
-  // Every body uses the CalendarCreateId already persisted in its Events row.
-  for (let offset = 0; offset < bodies.length; offset += 10) {
-    const batch = bodies.slice(offset, offset + 10); let responses;
-    try {
-      responses = UrlFetchApp.fetchAll(batch.map(body => ({url, method: 'post', contentType: 'application/json',
-        headers: {Authorization: authorization}, payload: JSON.stringify(body), muteHttpExceptions: true, followRedirects: false})));
-    } catch (_) {
-      batch.forEach(() => results.push({error: 'Calendar batch response was not confirmed. Retry to recover the saved creation IDs.'}));
-      continue;
-    }
-    batch.forEach((body, index) => {
+  if (!bodies.length) return [];
+  const url = 'https://www.googleapis.com/calendar/v3/calendars/' + encodeURIComponent(CONFIG.CALENDAR_ID) + '/events?sendUpdates=none';
+  const authorization = 'Bearer ' + ScriptApp.getOAuthToken(), results = new Array(bodies.length);
+  // Keep original row positions and persisted CalendarCreateIds even when only
+  // one member of a parallel group is throttled. Never replay a confirmed POST.
+  const size = 5;
+  for (let offset = 0; offset < bodies.length; offset += size) {
+    if (offset) Utilities.sleep(500);
+    let group = bodies.slice(offset, offset + size).map((body, i) => ({body, index: offset + i}));
+    for (let attempt = 0; group.length && attempt <= 3; attempt++) {
+      if (attempt) Utilities.sleep(1000 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 250));
+      let responses;
       try {
-        const response = responses[index], code = response.getResponseCode();let event;
-        try {event = JSON.parse(response.getContentText());} catch (_) {throw new Error('Calendar returned an unreadable response. Retry to recover this event.');}
-        if (code === 409) {
-          results.push({event: qviOwnCalendarEvent_(Calendar.Events.get(CONFIG.CALENDAR_ID, body.id), body), recovered: true});
-        } else if (code >= 200 && code < 300 && event.id === body.id) {
-          results.push({event: qviOwnCalendarEvent_(event, body), recovered: false});
-        } else throw new Error('Calendar ' + code + ': ' + String(event.error && event.error.message || 'creation was not confirmed').slice(0, 300));
-      } catch (error) {results.push({error: error.message});}
-    });
+        responses = UrlFetchApp.fetchAll(group.map(({body}) => ({url, method: 'post', contentType: 'application/json',
+          headers: {Authorization: authorization}, payload: JSON.stringify(body), muteHttpExceptions: true, followRedirects: false})));
+      } catch (_) {
+        group.forEach(({index}) => {results[index] = {error:'Calendar batch response was not confirmed. Retry to recover the saved creation IDs.'};});
+        break;
+      }
+      const retry = [];
+      group.forEach(({body, index}, position) => {
+        try {
+          const response = responses[position], code = response.getResponseCode();
+          let event;
+          try {event = JSON.parse(response.getContentText());} catch (_) {
+            if (code !== 429) throw new Error('Calendar returned an unreadable response. Retry to recover this event.');
+          }
+          if (attempt < 3 && qdpInboxThrottled_(code, event?.error)) {
+            retry.push({body, index});
+          } else if (code === 409) {
+            results[index] = {event:qviOwnCalendarEvent_(Calendar.Events.get(CONFIG.CALENDAR_ID, body.id), body), recovered:true};
+          } else if (code >= 200 && code < 300 && event?.id === body.id) {
+            results[index] = {event:qviOwnCalendarEvent_(event, body), recovered:false};
+          } else {
+            const reason = String(event?.error?.message || (code === 429 ? 'Rate Limit Exceeded' : 'creation was not confirmed')).slice(0,300);
+            throw new Error('Calendar ' + code + ': ' + reason);
+          }
+        } catch (error) {results[index] = {error:error.message};}
+      });
+      group = retry;
+    }
   }
   return results;
 }
@@ -401,7 +425,7 @@ function qdpInboxImport_(items, phase) {
         qdpInboxValidateEvent_(item.fields, ss_().getSpreadsheetTimeZone());
         if(item.fields.SeriesPlan)qrsPlan_(item.fields.SeriesPlan,item.fields.StartDate,item.fields.Timezone||'America/New_York',item.fields.StartTime);
         item.savedFlyer = '';
-        if (phase !== 'calendar' && (item.fields.RawFlyerURL || item.fields.Flyer_URL)) {
+        if (item.fields.ArtworkDecision !== 'none' && phase !== 'calendar' && (item.fields.RawFlyerURL || item.fields.Flyer_URL)) {
           try {item.savedFlyer = qdpInboxFlyer_(item.id, item.fields).url;}
           catch (error) {item.flyerWarning = 'Added without a flyer: ' + error.message;}
         }
@@ -493,6 +517,7 @@ function qdpInboxImport_(items, phase) {
           row[table.headers.indexOf('SeriesPlan')]=f.SeriesPlan;
           row[table.headers.indexOf('Repeat')]=QRS_RULES_[JSON.parse(f.SeriesPlan).rule];
         }
+        if(f.ArtworkDecision==='none' && table.headers.includes('FlyerScope'))row[table.headers.indexOf('FlyerScope')]='No flyer';
         if(table.headers.includes('FlyerKind')&&item.savedFlyer)row[table.headers.indexOf('FlyerKind')]=f.FlyerKind||'event';
         const lineup = table.headers.indexOf('Lineup_Raw'); if (lineup >= 0) row[lineup] = f.Lineup_Raw;
         qviApplyDerived_(row, c, draft, lookups, true);

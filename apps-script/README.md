@@ -1,5 +1,14 @@
 # QDP public-data publisher, event pages, and profiles
 
+## Discovery Review, v7.5.1
+
+For an Index already on v7.5.0, replace only DiscoveryInbox.gs and RecurringEvents.gs.
+Keep the installed Core.gs and Imports.gs. Save and reload the Index, then run
+**QDP → Recurring events → Set up recurring events** once to refresh the Repeat
+dropdown. Update the existing web app deployment to a new version with the
+same URL and access settings. Refresh Discovery Review. Existing events, triggers,
+and approvals do not need to be re-created.
+
 ## Recurrence and flyer updates, v7.5.0
 
 In the existing bound project replace Core.gs, Imports.gs and DiscoveryInbox.gs with the release copies. Add RecurringEvents.gs once. Keep the current PublicData, ArchiveReview, triggers and services. Reload the Index, run QDP → Recurring events → Set up recurring events, then Pull Calendar → Sheet (Windowed). Update the existing web app deployment to a new version with the same URL. Refresh Admin.

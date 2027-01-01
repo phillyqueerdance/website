@@ -6,7 +6,7 @@ import vm from 'node:vm';
 import {sqliteD1} from './helpers/d1-sqlite.mjs';
 import {performanceAction,syncSnapshot,matchFacts} from '../functions/discovery-performance.js';
 import {readSnapshot} from '../functions/discovery-snapshot.js';
-import {stage,saveItem,listItems,meta,setMeta} from '../functions/discovery-store.js';
+import {stage,saveItem,listItems,meta,setMeta,applyExclusions} from '../functions/discovery-store.js';
 import {discoveryRequest} from '../functions/discovery-api.js';
 import {pipelinePayload} from '../tools/discovery/pipeline-payload.mjs';
 const event=(id,date,title='Party')=>({eventId:id,title,location:'Test room',venueId:'ROOM',sourceUrl:'https://www.instagram.com/p/'+id+'/',fields:{start:date+'T22:00:00-05:00',lineup:'DJ Test',description:'Verified copy'},revision:'revision-'+id});
@@ -72,6 +72,7 @@ test('cross-posts reuse pending identity through venue aliases and preserve owne
  await syncSnapshot(db,async()=>snapshot([]));const matching=await matchFacts(db,{facts:[{date:'2099-12-19',sources:['https://www.instagram.com/p/NEW/']}]});
  const payload=await pipelinePayload({candidates:[{fields:{...fields,Location:'Alias room',Event_URL:'https://www.instagram.com/p/NEW/',Description:'New source copy'}}]},matching);
  assert.equal(payload.items[0].discovery.id,pending.id);await stage(db,payload.items);
+ assert.equal((await listItems(db)).items[0].decision,'EXCLUDE');await applyExclusions(db);
  pending=(await listItems(db,{view:'excluded'})).items[0];assert.equal(pending.decision,'EXCLUDE');assert.equal(pending.fields.Description,'Owner copy');
 });
 test('corrections keep fresh EventID baselines and existing correction identity format',async()=>{

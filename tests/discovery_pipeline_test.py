@@ -286,6 +286,40 @@ class DiscoveryPipelineTest(unittest.TestCase):
         pipeline.finish(review)
         self.assertFalse(endpoint.posts)
 
+    def test_hold_copy_is_checked_before_any_delivery(self):
+        from pipeline import missing_descriptions
+        review = {'candidates': [{'title':'Night', 'readiness':'HOLD', 'description':' '},
+                                 {'description': 'HOLD: missing flyer'},
+                                 {'fields':{'Description':'Come dance with Bowie and Belle at the bar!'}}]}
+        self.assertEqual(missing_descriptions(review), [0, 1])
+        pipeline = Pipeline({}, self.directory, 'copy', FakeEndpoint()).load()
+        with self.assertRaisesRegex(ValueError, 'HOLD'):
+            pipeline.finish(review)
+
+    def test_shared_schedule_uses_one_preserved_image_only_on_confirmed_nights(self):
+        writes = []
+        endpoint = FakeEndpoint()
+        def call(action,body):
+            if action == 'flyers':
+                writes.append(body)
+                return {'flyers':[{'id':body['items'][0]['id'],'url':'https://drive.google.com/uc?id=shared'}]}
+            return endpoint(action,body)
+        pipeline = Pipeline({}, self.directory, 'schedule', call).load()
+        path = self.image()
+        visual = {'visualId':'calendar','kind':'image','sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'path':str(path)}
+        pipeline.data={'media':{'visuals':[visual],'assets':[{'images':[visual],'postKey':'schedule','sourceUrl':'https://example.org/events','url':'https://example.org/art.jpg'}]}}
+        review={'postReviews':[{'key':'schedule','fullResolutionVisuals':['calendar']}],
+                'flyers':[{'candidateIndices':[0,2],'kind':'schedule','visualId':'calendar','verified':True}]}
+        payload={'items':[{'kind':'event','fields':{},'discovery':{'id':str(i)*64},'_review':{'kind':'candidate','index':i}} for i in range(3)]}
+        pipeline.preserve(payload,review)
+        self.assertEqual(len(writes),1)
+        for i in [0,2]:
+            self.assertEqual(payload['items'][i]['fields']['Flyer_URL'],'https://drive.google.com/uc?id=shared')
+            self.assertEqual(payload['items'][i]['fields']['FlyerKind'],'schedule')
+        self.assertNotIn('Flyer_URL',payload['items'][1]['fields'])
+        with self.assertRaisesRegex(ValueError,'candidate list'):
+            pipeline.selected_items({'kind':'schedule','candidateIndices':[5]},payload)
+
     def test_one_correction_index_preserves_distinct_gallery_receipts_and_copy(self):
         endpoint = FakeEndpoint()
         def call(action, body):

@@ -1,3 +1,4 @@
+import {hasCopy,draftDescription} from '../shared/discovery-description.js';
 import { discoveryIdentity, validateIdentity, digest } from '../shared/discovery-identity.js';
 
 export const TASK_ACTIONS = new Set(['bootstrap','items','stage','posts.read','posts.save','checkpoint','run.read','run.save','budget.reserve','snapshot','flyers']);
@@ -20,7 +21,24 @@ export const reviewScopeSQL = `(${upcomingSQL} OR ${unfinishedSQL})`;
 export const reviewUnitSQL = "COALESCE(json_extract(edits,'$.reviewId'),id)";
 const eventKeySQL = "upper(trim(json_extract(data,'$.eventId')))";
 const editableSQL = "status IN ('pending','failed') AND NOT COALESCE(json_extract(result,'$.sheetSaved'),0) AND NOT COALESCE(json_extract(result,'$.calendarCreated'),0)";
-const cardKeySQL = `CASE WHEN kind='correction' AND ${eventKeySQL}<>'' AND ${editableSQL} AND decision<>'EXCLUDE'
+// Save the decision immediately, but keep this review card in its original
+// page and filters until the owner submits. Historical exclusions stay hidden.
+const pendingExclusionSQL = "decision='EXCLUDE' AND json_extract(edits,'$.excludeOnAdd') IS NOT NULL";
+const visibleSQL = "(decision<>'EXCLUDE' OR json_extract(edits,'$.excludeOnAdd') IS NOT NULL)";
+function decisionEditsSQL(value,decision) {
+  return decision==='EXCLUDE'
+    ? `json_set(${value},'$.excludeOnAdd',COALESCE(json_extract(edits,'$.excludeOnAdd'),NULLIF(decision,'EXCLUDE')))`
+    : `json_remove(${value},'$.excludeOnAdd')`;
+}
+function reviewFlagsSQL(decision) {
+  return decision==='EXCLUDE' ? '' : "is_new=0,is_updated=0,error='',status='pending',";
+}
+export async function applyExclusions(db) {
+  const result=await db.prepare(`UPDATE discovery_items SET edits=json_remove(edits,'$.excludeOnAdd'),
+    is_new=0,is_updated=0,version=version+1,updated_at=? WHERE ${pendingExclusionSQL} AND ${editableSQL}`).bind(now()).run();
+  return result.meta.changes;
+}
+const cardKeySQL = `CASE WHEN kind='correction' AND ${eventKeySQL}<>'' AND ${editableSQL} AND ${visibleSQL}
   THEN 'event:'||${eventKeySQL} ELSE ${reviewUnitSQL} END`;
 const distinct = values => [...new Set(values.filter(Boolean))];
 const memberVersions = rows => Object.fromEntries(rows.map(r=>[r.id,r.version]).sort(([a],[b])=>a.localeCompare(b)));
@@ -125,8 +143,9 @@ async function reviewPage(db,scope,params,match,filters,limit,offset) {
 
 export function reviewCounts(db) {
   return db.prepare(`SELECT COUNT(DISTINCT ${cardKeySQL}) AS total, COUNT(DISTINCT CASE WHEN decision='INCLUDE' THEN ${cardKeySQL} END) AS selected,
+    COUNT(DISTINCT CASE WHEN ${pendingExclusionSQL} THEN ${cardKeySQL} END) AS excluding,
     COUNT(DISTINCT CASE WHEN status='failed' OR error<>'' THEN ${cardKeySQL} END) AS failed FROM discovery_items
-    WHERE ${reviewScopeSQL} AND decision<>'EXCLUDE' AND status NOT IN ('imported','existing')`).bind(today()).first();
+    WHERE ${reviewScopeSQL} AND ${visibleSQL} AND status NOT IN ('imported','existing')`).bind(today()).first();
 }
 export function discoveryOrderSQL() {
   // Sort the entire inbox before LIMIT/OFFSET, including associations whose
@@ -145,16 +164,22 @@ export function database(env) {
   if (!env.QDP_DISCOVERY) throw new Error('Discovery Review is not configured.');
   return env.QDP_DISCOVERY;
 }
+function eventFlyer(fields, id) {
+  return {id:fields.FlyerDesign||id,url:fields.Flyer_URL||fields.RawFlyerURL,kind:fields.FlyerKind||'event',
+    raw:fields.RawFlyerURL||'',saved:!!fields.Flyer_URL};
+}
 export function record(row) {
   const source = parse(row.data), edits = parse(row.edits);
   const sourceValues = {};
   const fields={...source.fields,...edits.fields};
+  if(row.kind==='event' && ['pending','failed'].includes(row.status) && !parse(row.result).sheetSaved &&
+     !Object.hasOwn(edits.fields||{},'Description') && !hasCopy(fields.Description)) fields.Description=draftDescription(fields);
   // Swapping a pending event's flyer must leave the earlier design available
   // on reload and when a later delivery adds another option.
-  if(row.kind==='event' && source.fields?.Flyer_URL && fields.Flyer_URL && fields.Flyer_URL!==source.fields.Flyer_URL && fields.FlyerOptions){
+  if(row.kind==='event' && fields.FlyerOptions && (fields.Flyer_URL||fields.RawFlyerURL)){
     const options=parse(fields.FlyerOptions,[]);
-    const old=source.fields;
-    if(!options.some(o=>o.url===old.Flyer_URL))options.push({id:old.FlyerDesign||row.id,url:old.Flyer_URL,kind:old.FlyerKind||'event'});
+    const old=eventFlyer(source.fields,row.id);
+    if(old.url && old.url!==(fields.Flyer_URL||fields.RawFlyerURL) && !options.some(o=>o.url===old.url))options.push(old);
     fields.FlyerOptions=JSON.stringify(options);
   }
   // Legacy saves have no per-field history. Surface differences without dropping owner edits.
@@ -204,7 +229,10 @@ export function cleanFields(raw) {
     if(key==='FlyerKind'&&raw[key]&&!['event','series','schedule'].includes(raw[key]))throw Error('Choose the type of artwork.');
     if((key==='SeriesPlan'||key==='SuggestedSeries')&&raw[key]){
       const plan=JSON.parse(raw[key]);
-      if(!plan||!['weekly','fortnight','nth','last','day','custom'].includes(plan.rule)||
+      if(!plan||!['daily','weekdays','yearly','weekly','fortnight','nth','last','day','custom'].includes(plan.rule)||
+        (plan.interval!==undefined && (!Number.isInteger(plan.interval)||plan.interval<1||plan.interval>99))||
+        (plan.weekdays!==undefined && (plan.rule!=='weekly'||!Array.isArray(plan.weekdays)||!plan.weekdays.length||plan.weekdays.length>7||
+          plan.weekdays.some(d=>!Number.isInteger(d)||d<0||d>6)))||
         [plan.dates,plan.skip].some(xs=>xs!==undefined&&(!Array.isArray(xs)||xs.length>100||xs.some(d=>!/^\d{4}-\d{2}-\d{2}$/.test(d)))))throw Error('Check the repeat schedule.');
     }
     out[key]=raw[key];
@@ -260,13 +288,28 @@ export async function stage(db, items) {
       const earlier=values.find(v=>v.id===item.id);
       if(existing||earlier){
         const before=earlier?.data.fields||record(existing).fields,f={...item.data.fields};
+        if(!hasCopy(f.Description) && hasCopy(existing && parse(existing.data).fields?.Description))
+          f.Description=parse(existing.data).fields.Description;
         const options=new Map();
         for(const field of [before.FlyerOptions,f.FlyerOptions])if(field)for(const opt of JSON.parse(field)){
           if(opt?.id && /^https:\/\//.test(opt.url))options.set(opt.id,opt);
         }
+        if(!before.Flyer_URL && before.RawFlyerURL){
+          if(!f.RawFlyerURL && !f.Flyer_URL){
+            for(const k of ['RawFlyerURL','FlyerKind','FlyerDesign'])if(before[k])f[k]=before[k];
+          }else if(f.RawFlyerURL!==before.RawFlyerURL && f.Flyer_URL!==before.RawFlyerURL &&
+                   (!before.FlyerDesign || before.FlyerDesign!==f.FlyerDesign)){
+            const old=eventFlyer(before,item.id);
+            options.set(old.id,old);
+          }
+        }
         if(before.Flyer_URL){
-          if(f.Flyer_URL&&f.Flyer_URL!==before.Flyer_URL&&f.FlyerDesign&&f.FlyerDesign!==before.FlyerDesign){
-            options.set(f.FlyerDesign,{id:f.FlyerDesign,url:f.Flyer_URL,kind:f.FlyerKind||'event'});
+          const url=f.Flyer_URL||f.RawFlyerURL;
+          if(url && url!==before.Flyer_URL && url!==before.RawFlyerURL && (!f.FlyerDesign || f.FlyerDesign!==before.FlyerDesign)){
+            const next=eventFlyer(f,f.FlyerDesign||await digest(url));
+            options.set(next.id,next);
+          }else if(f.RawFlyerURL && (f.Flyer_URL===before.Flyer_URL || (f.FlyerDesign && f.FlyerDesign===before.FlyerDesign))){
+            before.RawFlyerURL=f.RawFlyerURL;
           }
           for(const k of ['Flyer_URL','RawFlyerURL','FlyerKind','FlyerDesign']) {
             if(before[k])f[k]=before[k];else delete f[k];
@@ -305,7 +348,7 @@ export async function stage(db, items) {
       WHERE alias IN (SELECT value FROM json_each(?)) AND (kind=? OR decision IN ('WAIT','EXCLUDE'))
       AND (?='event' OR item_id=? OR decision IN ('WAIT','EXCLUDE')) ORDER BY updated_at DESC LIMIT 1),decision)
       WHERE id=? AND json_extract(edits,'$.reviewId') IS NULL AND status NOT IN ('accepted','importing','ready','imported','existing')
-      AND NOT COALESCE(json_extract(result,'$.sheetSaved'),0)`)
+      AND json_extract(edits,'$.excludeOnAdd') IS NULL AND NOT COALESCE(json_extract(result,'$.sheetSaved'),0)`)
       .bind(JSON.stringify(item.data.discovery.aliases),item.kind,item.kind,item.id,item.id));
   }
   // At most ten proposals with eight aliases; split transaction groups to fit Free request limits.
@@ -315,15 +358,15 @@ export async function stage(db, items) {
 export async function listItems(db,body={}) {
   const view=String(body.view||'all'),limit=Math.min(50,Math.max(1,Number(body.limit)||25)),offset=Math.max(0,Number(body.offset)||0);
   const day=today(); let where=reviewScopeSQL,params=[day];
-  if(view==='excluded') where+=" AND decision='EXCLUDE'";
+  if(view==='excluded') where+=" AND decision='EXCLUDE' AND json_extract(edits,'$.excludeOnAdd') IS NULL";
   else if(view==='imported') where+=" AND status IN ('imported','existing')";
   else {
-    where+=" AND decision<>'EXCLUDE' AND status NOT IN ('imported','existing')";
+    where+=` AND ${visibleSQL} AND status NOT IN ('imported','existing')`;
   }
   const scope=where, match=[],filters=[];
   if(view==='new') match.push('is_new=1');
   if(view==='updated') match.push('is_updated=1');
-  if(view==='waiting') match.push("decision='WAIT'");
+  if(view==='waiting') match.push("(decision='WAIT' OR (decision='EXCLUDE' AND json_extract(edits,'$.excludeOnAdd')='WAIT'))");
   if(view==='failed') match.push("(status='failed' OR error<>'')");
   if(/^\d{4}-\d{2}-\d{2}$/.test(body.query||'')) {match.push(`${effectiveDateSQL}=?`);filters.push(body.query);}
   else if(body.query) {match.push("(data LIKE ? OR edits LIKE ?)");filters.push('%'+String(body.query).slice(0,150)+'%','%'+String(body.query).slice(0,150)+'%');}
@@ -440,10 +483,10 @@ async function saveReview(db,body) {
   const stamp=now(),versions=JSON.stringify(memberVersions(rows)),nonce=crypto.randomUUID();
   const date=edits.effectiveDate||parse(row.data).fields.StartDate||row.date;
   const [saved]=await db.batch([
-    db.prepare(`UPDATE discovery_items SET edits=json_set(
+    db.prepare(`UPDATE discovery_items SET edits=${decisionEditsSQL(`json_set(
       CASE WHEN id=? THEN json_set(edits,'$.card',json(?)) ELSE json_remove(edits,'$.card') END,
-      '$.reviewId',?,'$.effectiveDate',?,'$._nonce',?),
-      decision=?,version=version+1,is_new=0,is_updated=0,error='',status='pending',updated_at=?
+      '$.reviewId',?,'$.effectiveDate',?,'$._nonce',?)`,decision)},
+      decision=?,version=version+1,${reviewFlagsSQL(decision)}updated_at=?
       WHERE ${versionsSQL}`)
       .bind(row.id,JSON.stringify(edits),row.id,date,nonce,decision,stamp,versions,versions,Date.now()),
     db.prepare(`INSERT INTO discovery_decisions(alias,item_id,kind,date,decision,updated_at)
@@ -477,8 +520,8 @@ export async function saveItem(db,body) {
   edits._nonce=nonce;
   const artOnly=current.kind==='correction' && (edits.fields.ArtworkDecision==='keep' ||
     current.fields.FlyerDesign || Object.keys(current.changes).every(key=>key==='flyer')&&current.changes.flyer);
-  const stamp=now(),aliases=artOnly?[row.id]:current.discovery.aliases,statements=[db.prepare(`UPDATE discovery_items SET edits=?,decision=?,
-    version=version+1,is_new=0,is_updated=0,error='',status='pending',updated_at=? WHERE id=? AND version=? AND status<>'importing'`)
+  const stamp=now(),aliases=artOnly?[row.id]:current.discovery.aliases,statements=[db.prepare(`UPDATE discovery_items SET edits=${decisionEditsSQL("?",decision)},decision=?,
+    version=version+1,${reviewFlagsSQL(decision)}updated_at=? WHERE id=? AND version=? AND status<>'importing'`)
     .bind(JSON.stringify(edits),decision,stamp,row.id,row.version)];
   // Include is intent here; a separate status records completed imports.
   const savedAliases=current.kind==='correction'&&decision!=='EXCLUDE'?[row.id]:aliases;
@@ -486,7 +529,7 @@ export async function saveItem(db,body) {
     SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM discovery_items WHERE id=? AND json_extract(edits,'$._nonce')=?)
     ON CONFLICT(alias) DO UPDATE SET item_id=excluded.item_id,kind=excluded.kind,date=excluded.date,
     decision=excluded.decision,updated_at=excluded.updated_at`).bind(alias,row.id,row.kind,row.date,decision,stamp,row.id,nonce));
-  if(decision!=='INCLUDE') statements.push(db.prepare(`UPDATE discovery_items SET decision=?,version=version+1,
+  if(decision!=='INCLUDE') statements.push(db.prepare(`UPDATE discovery_items SET edits=${decisionEditsSQL("edits",decision)},decision=?,version=version+1,
     updated_at=? WHERE id<>? AND json_extract(edits,'$.reviewId') IS NULL AND status NOT IN ('accepted','importing','ready','imported','existing')
     AND NOT COALESCE(json_extract(result,'$.sheetSaved'),0)
     AND id IN (SELECT item_id FROM discovery_aliases WHERE alias IN (SELECT value FROM json_each(?)))

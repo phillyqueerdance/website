@@ -25,7 +25,7 @@ function fixture(){
     qviValidateIds_:()=>{},qviEventId_:(draft,existing)=>{let id='EVENT-121999',n=0;while(existing.ids.has(id))id='EVENT-'+(++n);existing.ids.add(id);return id;},
     qviHash_:hash,qviApplyDerived_:()=>{},qdpAdminRevision_:hash,normalizeKey_:s=>String(s).toLowerCase().replace(/[^a-z0-9]/g,''),stripIdentityEmojis_:s=>s,stripAllQdpMetadata_:s=>s,
     qviDate_:v=>v instanceof Date?v.toISOString().slice(0,10):v,qviTime_:v=>v instanceof Date?v.toISOString().slice(11,19):v,qviWall_:(d,t)=>new Date(d+'T'+t+(t.length===5?':00':'')+'Z'),
-    eventIdForApi_:s=>s,Utilities:{formatDate:(d,z,p)=>p==='yyyy-MM-dd'?d.toISOString().slice(0,10):d.toISOString()},
+    eventIdForApi_:s=>s,Utilities:{sleep:()=>{},formatDate:(d,z,p)=>p==='yyyy-MM-dd'?d.toISOString().slice(0,10):d.toISOString()},
     qdpApifyCorrectionTime_:s=>s,qdpApifyCorrectionReadCalendar_:id=>structuredClone(calendar.get(id)),qdpApifyCorrectionCheckRange_:(start,end)=>{if(Date.parse(end)<=Date.parse(start))throw new Error('Invalid range');},
     sheetValuesEqual_:(a,b)=>a instanceof Date&&b instanceof Date?+a===+b:a===b,qdpApplyEventSaveRules_:row=>({row}),
     qviSetRow_:(sh,n,row,original)=>{if(JSON.stringify(rows[n-2])!==JSON.stringify(original))throw new Error('The row changed');rows[n-2]=row.slice();calls.writes++;},
@@ -140,14 +140,14 @@ test('a Calendar correction failure retains the confirmed sheet receipt and reco
   f.context.Calendar.Events.patch=patch;const retry=f.context.qdpInboxCorrect_(item,f.table());assert.equal(retry.error,undefined);assert.equal(f.calendar.get(before.calendarId).description,'Revised copy');
 });
 
-test('all event rows are appended before Calendar creation, with twenty rows and two parallel groups',()=>{
+test('all event rows are appended before Calendar creation, with twenty rows and four paced groups',()=>{
   const f=fixture(),items=Array.from({length:20},(_,i)=>({...proposal('a'),id:(i+1).toString(16).padStart(64,'0'),fields:{...proposal('a').fields,'Title (internal)':'Party '+i}}));
   const sheet=f.context.qdpInboxImport_(items,'sheet');
   assert.equal(sheet.results.length,20);assert.equal(f.rows.length,20);assert.equal(f.calls.appends,1);assert.equal(f.calls.calendarBatches,0);assert.equal(f.calls.inserts,0);assert.equal(f.calls.lists,1);
   assert.ok(sheet.results.every(result=>result.sheetSaved&&result.needsCalendar));assert.ok(f.rows.every(row=>row[f.c.publish]==='No'));
   const calendar=f.context.qdpInboxImport_(items,'calendar');
   assert.ok(calendar.results.every(result=>result.calendarCreated&&!result.needsCalendar&&!result.error));
-  assert.equal(f.calls.calendarBatches,2);assert.equal(f.calls.inserts,20);assert.equal(f.calls.writes,2);assert.ok(f.rows.every(row=>row[f.c.calUpdated]===''&&row[f.c.publish]==='Yes'));
+  assert.equal(f.calls.calendarBatches,4);assert.equal(f.calls.inserts,20);assert.equal(f.calls.writes,2);assert.ok(f.rows.every(row=>row[f.c.calUpdated]===''&&row[f.c.publish]==='Yes'));
 });
 test('events without flyers bypass Drive and keep their essential validation',()=>{
   const f=fixture(),item=proposal('a');item.fields.RawFlyerURL='';item.fields.Flyer_URL='';
@@ -225,4 +225,43 @@ test('the installed importer accepts one checked flyer plus description and one 
   assert.equal(f.rows[0][f.c.flyer],url);
   assert.equal(f.rows[0][f.c.description],edit.changes.description);
   assert.equal(f.calendar.get(before.calendarId).description,edit.changes.description);
+});
+
+test('only throttled creates retry, with original IDs and per-row results in input order',()=>{
+  const f=fixture(),g=f.context,requests=[],sleeps=[];
+  g.Utilities.sleep=ms=>sleeps.push(ms);
+  const ok=g.UrlFetchApp.fetchAll;
+  g.UrlFetchApp.fetchAll=rs=>{
+    requests.push(rs.map(r=>JSON.parse(r.payload).summary));
+    return rs.map(r=>{
+      const {summary}=JSON.parse(r.payload);
+      const error=(code,reason,message)=>({getResponseCode:()=>code,getContentText:()=>JSON.stringify({error:{errors:[{reason}],message}})});
+      if(summary==='Party 0'&&requests.length===1)return error(403,'rateLimitExceeded','Rate Limit Exceeded');
+      if(summary==='Party 1')return error(403,'forbidden','Forbidden');
+      if(summary==='Party 2')return error(429,'rateLimitExceeded','Too many requests');
+      if(summary==='Party 3'&&requests.length===1)return error(403,'userRateLimitExceeded','User Rate Limit Exceeded');
+      return ok([r])[0];
+    });
+  };
+  const items=Array.from({length:6},(_,i)=>({...proposal(String(i)),fields:{...proposal('a').fields,'Title (internal)':'Party '+i}}));
+  const result=g.qdpInboxImport_(items).results;
+  assert.deepEqual(plainArray(requests),[['Party 0','Party 1','Party 2','Party 3','Party 4'],['Party 0','Party 2','Party 3'],['Party 2'],['Party 2'],['Party 5']]);
+  function plainArray(v){return JSON.parse(JSON.stringify(v));}
+  assert.equal(sleeps.length,4);
+  [1000,2000,4000,500].forEach((v,i)=>assert.ok(sleeps[i]>=v&&sleeps[i]<v+500));
+  assert.equal(result.filter(r=>r.error).length,2);
+  assert.match(result.find(r=>r.id===items[1].id).error,/Forbidden/);
+  assert.match(result.find(r=>r.id===items[2].id).error,/429/);
+  for(const i of [0,3,4,5])assert.equal(f.rows[i][f.c.calId],f.rows[i][f.c.createId]);
+  assert.equal(f.calendar.size,4);
+  g.UrlFetchApp.fetchAll=ok;
+  assert.equal(g.qdpInboxImport_([items[2]]).results[0].calendarCreated,true);
+  assert.equal(f.rows.length,6);assert.equal(f.calendar.size,5);
+});
+test('declining a supplied schedule never downloads it or substitutes its original',()=>{
+  const f=fixture(),p=proposal('a');
+  Object.assign(p.fields,{ArtworkDecision:'none',FlyerKind:'schedule',Flyer_URL:'https://drive.google.com/uc?id=shared'});
+  const r=f.context.qdpInboxImport_([p]).results[0];
+  assert.equal(r.warning,undefined);assert.equal(f.calls.downloads,0);
+  assert.equal(f.rows[0][f.c.flyer],'');assert.equal(f.calendar.size,1);
 });

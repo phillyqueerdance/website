@@ -158,3 +158,6 @@ details .discovery-handles { max-height: 18rem; overflow-y: auto; padding: 4px; 
 .discovery-flyer-choice:disabled { cursor: wait; }
 .discovery-variant-count { color: var(--yellow); margin: 0 0 6px; font-size: .78rem; }
 .discovery-variants { max-width: 100%; width: 100%; margin: 0 0 10px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: #111115; color: var(--text); font: inherit; font-size: .83rem; }
+.discovery-no-flyer[aria-pressed="true"] { border-color: var(--green); color: #b9f6d8; background: #16372b; }
+.discovery-picker-date { margin-bottom: 8px; }
+.discovery-page .discovery-proposed select { width:100%; min-width:0; }

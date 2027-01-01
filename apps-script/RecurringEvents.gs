@@ -1,9 +1,10 @@
 /**
- * Queer Dance Philly 7.5.0 · recurring events and flyer inheritance.
+ * Queer Dance Philly 7.5.1 · recurring events and flyer inheritance.
  * Install alongside Core, DiscoveryInbox and Imports. Run setup once from QDP.
  * Dates in Events are Calendar occurrences. No parent event is a listing.
  */
 const QRS_RULES_ = Object.freeze({
+  daily:'Daily', weekdays:'Every weekday (Monday to Friday)', yearly:'Annually',
   weekly:'Weekly', fortnight:'Every other week', nth:'Monthly by weekday',
   last:'Monthly on last weekday', day:'Monthly by date', custom:'Custom dates'
 });
@@ -74,7 +75,14 @@ function qrsPlan_(input,first,zone,startTime){
   const p=typeof input==='string'?JSON.parse(input):input;
   if(!p || !Object.hasOwnProperty.call(QRS_RULES_,p.rule))throw Error('Choose a repeat schedule.');
   const d=new Date(qviDate_(first)+'T12:00:00Z'), day=d.getUTCDate(), weekday=['SU','MO','TU','WE','TH','FR','SA'][d.getUTCDay()];
-  const spec={weekly:'FREQ=WEEKLY',fortnight:'FREQ=WEEKLY;INTERVAL=2',
+  const interval=p.interval===undefined?1:p.interval;
+  if(!Number.isInteger(interval)||interval<1||interval>99||interval!==1&&['custom','fortnight','weekdays'].includes(p.rule))
+    throw Error('Choose a valid repeat interval from 1 to 99.');
+  if(p.rule==='weekdays'&&[0,6].includes(d.getUTCDay()))throw Error('Choose a weekday as the first date.');
+  if(p.weekdays!==undefined && (p.rule!=='weekly'||!Array.isArray(p.weekdays)||p.weekdays.length>7||
+      !p.weekdays.includes(d.getUTCDay())||new Set(p.weekdays).size!==p.weekdays.length||
+      p.weekdays.some(n=>!Number.isInteger(n)||n<0||n>6)))throw Error('Select valid weekdays including the first date.');
+  const spec={daily:'FREQ=DAILY',yearly:'FREQ=YEARLY',weekdays:'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR',weekly:'FREQ=WEEKLY',fortnight:'FREQ=WEEKLY;INTERVAL=2',
     nth:'FREQ=MONTHLY;BYDAY='+Math.ceil(day/7)+weekday,last:'FREQ=MONTHLY;BYDAY=-1'+weekday,
     day:'FREQ=MONTHLY;BYMONTHDAY='+day};
   if(p.rule==='last' && qviAddDays_(first,7).slice(0,7)===first.slice(0,7))throw Error('The first date must be the last such weekday of its month.');
@@ -91,6 +99,8 @@ function qrsPlan_(input,first,zone,startTime){
     end=extra[extra.length-1];
   }else{
     let rule='RRULE:'+spec[p.rule];
+    if(interval>1)rule+=';INTERVAL='+interval;
+    if(p.weekdays)rule+=';BYDAY='+p.weekdays.map(i=>['SU','MO','TU','WE','TH','FR','SA'][i]).join(',')+';WKST=MO';
     if(p.end==='until'){
       end=qviDate_(p.until);
       if(end<=first)throw Error('Choose a last date after the first night.');
@@ -168,7 +178,10 @@ function qrsOnPull_(ctx,event,row,fresh,day){
         const master=Calendar.Events.get(CONFIG.CALENDAR_ID,id,{fields:'id,recurrence,start'});
         const rule=master.recurrence?.find(r=>r.startsWith('RRULE:'))||'';
         if(master.start?.dateTime)s.first=qrsLocalDay_(master.start.dateTime);
-        if(/^RRULE:FREQ=WEEKLY(?:;|$)/.test(rule)&&!rule.includes(',')&&!/;INTERVAL=(?![12](?:;|$))/.test(rule))
+        if(/^RRULE:FREQ=DAILY(?:;|$)/.test(rule)&&!rule.includes('BY'))s.rule='daily';
+        else if(/^RRULE:FREQ=YEARLY(?:;|$)/.test(rule)&&!rule.includes('BY'))s.rule='yearly';
+        else if(rule.includes('FREQ=WEEKLY')&&rule.includes('BYDAY=MO,TU,WE,TH,FR')&&!rule.includes('INTERVAL='))s.rule='weekdays';
+        else if(/^RRULE:FREQ=WEEKLY(?:;|$)/.test(rule)&&!rule.includes(',')&&!/;INTERVAL=(?![12](?:;|$))/.test(rule))
           s.rule=/;INTERVAL=2(?:;|$)/.test(rule)?'fortnight':'weekly';
         else if(rule.includes('FREQ=MONTHLY')&&!rule.includes('INTERVAL=')&&!rule.includes(',')){
           if(rule.includes('BYMONTHDAY='))s.rule='day';
@@ -240,15 +253,35 @@ function qrsCheckOverlap_(entry){
     pageToken=page.nextPageToken;
   }while(pageToken);
 }
+// Calculate from calendar dates so DST changes do not shift a night.
+function qrsOccurs_(first, d, i, p) {
+  if(!i)return true;
+  const day=d.getUTCDay(), same=day===first.getUTCDay(), n=p.interval||1;
+  switch(p.rule){
+    case 'daily': return i%n===0;
+    case 'weekdays': return day>0 && day<6;
+    case 'yearly': return (d.getUTCFullYear()-first.getUTCFullYear())%n===0 &&
+      d.getUTCMonth()===first.getUTCMonth() && d.getUTCDate()===first.getUTCDate();
+    case 'fortnight': return i%14===0;
+    case 'weekly': {
+      const week=Math.floor((i+(first.getUTCDay()+6)%7)/7);
+      return week%n===0 && (p.weekdays ? p.weekdays.includes(day) : same);
+    }
+    case 'day': case 'nth': case 'last': {
+      const months=(d.getUTCFullYear()-first.getUTCFullYear())*12+d.getUTCMonth()-first.getUTCMonth();
+      if(months%n)return false;
+      if(p.rule==='day')return d.getUTCDate()===first.getUTCDate();
+      if(p.rule==='last')return same && new Date(+d+7*86400000).getUTCMonth()!==d.getUTCMonth();
+      return same&&Math.ceil(d.getUTCDate()/7)===Math.ceil(first.getUTCDate()/7);
+    }
+    default:return false;
+  }
+}
 function qrsDates_(first,plan,last){
   const out=[], skipped=new Set(plan.skip||[]), from=new Date(first+'T12:00Z');
   for(let day=first,i=0,n=0;day<=last&&i<3660;day=qviAddDays_(day,1),i++){
     if(plan.end==='until'&&day>plan.until)break;
-    const d=new Date(day+'T12:00Z'), same=d.getUTCDay()===from.getUTCDay();
-    if(i===0 || plan.rule==='weekly'&&same || plan.rule==='fortnight'&&i%14===0 ||
-      plan.rule==='day'&&d.getUTCDate()===from.getUTCDate()||
-      plan.rule==='nth'&&same&&Math.ceil(d.getUTCDate()/7)===Math.ceil(from.getUTCDate()/7)||
-      plan.rule==='last'&&same&&day.slice(0,7)!==qviAddDays_(day,7).slice(0,7)){
+    if(qrsOccurs_(from,new Date(day+'T12:00Z'),i,plan)){
       if(!skipped.has(day))out.push(day);
       if(plan.end==='count'&&++n>=+plan.count)break;
     }
@@ -456,7 +489,7 @@ function qrsLocalDay_(stamp){
 function qrsChanges_(body,t) {
   const {source:x,s,all}=qrsResolve_(t,body.eventId),today=qrsToday_(),mode=body.mode;
   const upcoming=all.filter(e=>e.day>=today);
-  const data={title:x.label,day:x.day,rule:QRS_RULES_[s.rule]||'Calendar series',verified:s.verified,tracked:!!s.adopted,
+  const data={title:x.label,day:x.day,firstDate:s.first,rule:QRS_RULES_[s.rule]||'Calendar series',verified:s.verified,tracked:!!s.adopted,
     ...qrsDue_(s,today),end:s.end||'',eventId:x.eventId,flyer:x.url,defaultFlyer:qrsDefault_(s,x.day),
     dates:upcoming.map(e=>({eventId:e.eventId,day:e.day,personal:e.protected})),link:x.link};
   if(!mode||mode==='detail')return data;
@@ -645,8 +678,9 @@ function qrsDialog_(config){
   <option value="cancel">Cancel this occurrence only</option><option value="end">End after date (inclusive)</option></select>
   <label id="dayBox">Date <input id="day" type="date"></label></div>
   <section id="settings"><b id="title"></b><label>Repeats<select id="rule"></select></label>
-  <label>Schedule ends<select id="end"><option value="open">Ongoing · check every eight weeks</option>
-  <option value="until">Through a date</option><option value="count">After a number of dates</option></select></label>
+  <label id="intervalBox">Repeat every (units of the selected frequency)<input type="number" id="interval" min="1" max="99" value="1"></label>
+  <label>Ends<select id="end"><option value="open">Never · check every eight weeks</option>
+  <option value="until">On a date</option><option value="count">After a number of occurrences</option></select></label>
   <input type="date" id="until" aria-label="Last date"><input type="number" id="count" value="8" min="2" max="1000" aria-label="Occurrences">
   <label>Additional dates, YYYY-MM-DD, separated by commas<textarea id="dates" rows="1"></textarea></label>
   <label>Skip these dates, YYYY-MM-DD<textarea id="skip" rows="1"></textarea></label>
@@ -657,10 +691,19 @@ function qrsDialog_(config){
   <p id="status" role="status"></p><button id="preview">Preview</button> <button id="apply" hidden>Confirm</button>
   <script>
   const cfg=${safe}, $=id=>document.getElementById(id), rules=${JSON.stringify(QRS_RULES_)};
+  if(cfg.first){
+    const anchor=new Date(cfg.first+'T12:00Z');
+    const wd=anchor.toLocaleDateString('en-US',{weekday:'long',timeZone:'UTC'});
+    const ordinal=['first','second','third','fourth','fifth'][Math.floor((anchor.getUTCDate()-1)/7)];
+    Object.assign(rules,{weekly:'Weekly on '+wd,fortnight:'Every 2 weeks on '+wd,nth:'Monthly on the '+ordinal+' '+wd,
+      last:'Monthly on the last '+wd, day:'Monthly on day '+anchor.getUTCDate(),
+      yearly:'Annually on '+anchor.toLocaleDateString('en-US',{month:'long',day:'numeric',timeZone:'UTC'})});
+  }
   for(const [k,v] of Object.entries(rules)) $('rule').add(new Option(v,k));
   for(const [i,x] of (cfg.items||[]).entries()) $('target').add(new Option([x.reminder,x.name,x.first].filter(Boolean).join(' · '),i));
   const plan=cfg.plan||{};
   $('rule').value=plan.rule||cfg.rule||'weekly';$('end').value=plan.end||'open';$('until').value=plan.until||'';
+  $('interval').value=plan.interval||1;
   $('count').value=plan.count||8;$('skip').value=(plan.skip||[]).join(', ');$('dates').value=(plan.dates||[]).join(', ');
   $('flyer').checked=plan.reuseFlyer??cfg.reuse??false;$('description').checked=!!plan.reuseDescription;
   $('lineup').checked=!!plan.reuseLineup;$('link').checked=!!plan.reuseLink;
@@ -676,6 +719,7 @@ function qrsDialog_(config){
     $('dayBox').hidden=!['reviewOn','move','dates','extend','end'].includes(mode);
     $('until').hidden=$('end').value!=='until';$('count').hidden=$('end').value!=='count';
     $('end').disabled=$('rule').value==='custom';
+    $('intervalBox').hidden=['custom','weekdays','fortnight'].includes($('rule').value);
   }
   function resetDay(){const x=cfg.items?.[+$('target').value];$('day').value=$('mode').value==='end'?x?.first||'':'';update();}
   document.addEventListener('input',update);$('target').onchange=$('mode').onchange=resetDay;resetDay();
@@ -683,6 +727,8 @@ function qrsDialog_(config){
   function send(confirm){
     const n=version, p={rule:$('rule').value,end:$('end').value,count:+$('count').value,until:$('until').value,dates:days('dates'),skip:days('skip'),
       reuseFlyer:$('flyer').checked,reuseDescription:$('description').checked,reuseLineup:$('lineup').checked,reuseLink:$('link').checked};
+    if(!$('intervalBox').hidden && +$('interval').value!==1)p.interval=+$('interval').value;
+    if(p.rule==='weekly' && plan.weekdays)p.weekdays=plan.weekdays;
     const input=confirm?pending:cfg.create?{selected:cfg.selected,revision:cfg.revision,plan:p}:
       {mode:$('mode').value,eventId:cfg.items[+$('target').value].eventId,date:$('day').value,plan:p};
     $('preview').disabled=$('apply').disabled=true;$('status').textContent='Working…';

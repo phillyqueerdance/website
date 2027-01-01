@@ -17,10 +17,9 @@ to https://queerdancephilly.com/admin/discovery. Excel is an optional export.
 ## Separate task scopes
 
 This Admin-inbox review covers the approved Instagram roster, its scoped flyer
-recovery queue, and the public schedule at Val's. Val's is the only dedicated
-venue check. Skip dedicated schedule, ticket-page and fallback searches for Dolphin
-Tavern and Warehouse on Watts. Events at either venue found through the approved
-Instagram collection remain eligible under the usual rules. Keep caption and
+recovery queue, and the dedicated public schedule check at Val's. Every venue
+is eligible. Apply the same criteria to all rooms and allow targeted follow-up
+at any venue. Preserve prior decisions on individual events. Keep caption and
 visual review, matching, corrections, flyer preservation,
 pending-lead handling and durable delivery together in this task. Follow linked
 public sources or use targeted searches only to resolve facts, artwork or a
@@ -230,6 +229,19 @@ or schedule (temporary calendar or roundup). Prefer event over series over sched
 Do not replace a more specific design with a generic one. A later individual poster
 always merits a comparison, including when the saved artwork is a legacy schedule.
 
+Show the owner all available verified designs, including temporary venue
+calendars. Check each HOLD for artwork even when it lacks a lineup. For Val's
+and other schedule images, inspect the original once, read the printed nights,
+then attach it to **each** confirmed matching proposal. For example, one
+`flyers` entry can use `{"visualId":"<inspected ID>","verified":true,"kind":"schedule","candidateIndices":[0,2]}`.
+Individual `candidateIndex` entries using the same visual also work. For existing
+listings, use the matching `correctionIndex` for each night. Register public
+image URLs through `evidence` before inspecting. A shared venue or month alone
+does not establish a match. Never apply a venue calendar as a permanent series
+flyer. Keep schedules eligible for a later, more specific design. If a verified
+still fails to save, retain the original URL for preview and report the failure.
+Never claim a saved image without its receipt. Respect a saved no-flyer choice.
+
 Group factual changes and artwork for the same occurrence in one correction.
 For each distinct official design, even when the text is unchanged, use outcome
 `distinct`. Point `correctionIndex` to the correction for that EventID. Attach
@@ -248,8 +260,12 @@ Never combine different occurrences by title, venue, date, post or series alone.
 Propose a series only for explicit schedules with a confirmed first date and hours.
 Add candidate.seriesEvidence (quoted schedule and source) and candidate.seriesPlan,
 for example `{"rule":"weekly","end":"open","reuseFlyer":false}`. Supported rules
-are weekly, fortnight, nth (same ordinal weekday), last (last weekday of that kind),
-day (same day number), custom (dates array after first). Respect actual limits with
+include weekly, fortnight, nth (same ordinal weekday, e.g. the third Saturday),
+last (last weekday of that kind), day (same day number) and custom (dates after
+the first). With the 7.5.1 scripts, daily, weekdays and yearly are also available.
+Use interval for explicit periodic patterns, and weekdays (Sunday 0 through
+Saturday 6, including the first day) only with weekly. Keep a concrete first
+occurrence matching the chosen schedule. Respect actual limits with
 end until and until YYYY-MM-DD, or end count and count including first. Optional skip
 and dates arrays carry explicit exceptions. Never infer recurrence from art reuse.
 Group confirmed dates under one proposal. Avoid separate candidates already covered
@@ -328,17 +344,27 @@ some events. Broader discovery, news and mention searches run only in the separa
 daily task. No quota requires padding results.
 Verify source details and named edition-specific performers. All Philadelphia
 DJ-centered dance parties qualify regardless of genre or queer identity; queer,
-sapphic and trans relevance affects ranking only. Exclude NOTO and The Ave Live/
-The Ave from discovery. Rank today, tomorrow, next seven days, days 8–14, then later
+sapphic and trans relevance affects ranking only. Screen every venue equally.
+Rank today, tomorrow, next seven days, days 8–14, then later
 findings, chronologically. Keep unresolved/missing-lineup leads as waiting records.
 New recommendations require a confirmed named lineup and a usable flyer. A confirmed recurring schedule can be approved before DJs are announced. Keep those dates and add the DJs later.
 
 ## Review and delivery
 
-Write engaging, lively promotional descriptions that make events appealing.
-Use vivid, natural, event-specific promotional copy grounded in verified
-information. Do not invent facts, atmosphere, performers, identities,
-restrictions, or unsupported details. Avoid dry, list-like descriptions.
+Write original, lively promotional copy for **every** candidate, including HOLD,
+waiting, undated, recurring and missing-flyer leads. Supply `description` or
+`fields.Description` on each one. An incomplete lineup affects readiness only.
+Lead with one specific draw from the source, such as a named pairing, a theme
+or a music style. Write a short invitation in the event's own voice. With only
+a title and venue, make the invitation around those facts. Vary the openings.
+Keep HOLD, evidence, uncertainty and missing information in review notes.
+No boilerplate, placeholder copy, invented facts, genre, crowd or atmosphere.
+A series gets first-night copy even when it cannot be reused. For corrections,
+show existing copy and propose an engaging description when the listing lacks
+one and the facts support it. Keep artwork recovery separate from copy edits.
+Review `missingDescriptions` after `match`, fill those candidate indices and
+correct any placeholders in reviewed.json before `finish`. If validation flags
+a blank, repair the review and resume from the same evidence and run ID.
 Do not repeat event start or end times in Description: those belong in the structured StartTime/EndTime fields. The sole exception is when a source explicitly distinguishes doors opening from the event or music start; in that case, describe the verified doors time and event start time to clarify the difference. Do not add times to promotional copy merely for completeness, and never invent a doors time. No URLs or process/evidence notes in Description. Preserve verified hours in structured fields; assume only missing boundaries (10 PM / 2 AM), explicitly note assumptions in review notes rather than Description, and correct overnight dates. Never invent
 atmosphere, performers, identities or restrictions. Prefer the actual Instagram
 post URL in Event_URL. Leave Loc_Manual to the owner.
@@ -347,7 +373,7 @@ Before creating a new proposal, reuse the matching pending discovery identity.
 Do not create duplicate records for cross-posts or unchanged carry-forward items.
 Keep undated and incomplete leads visible with their exact missing requirements.
 New evidence can update a lead, while user edits and saved decisions remain owned
-by the inbox. Exclude suppresses the edition; a later Wait can restore it.
+by the inbox. Exclude saves the decision for the edition. The owner can undo it with Wait. The active card stays in place until Add selected to QDP.
 Include is selection intent. Only confirmed Google import/publication receipts
 establish completion; delivery or staging is not completion.
 
@@ -528,12 +554,16 @@ No workbook generation is required; use Admin Download Excel when requested.
 
 ## Owner import
 
-The signed-in owner edits proposals and saves Include / Wait / Exclude. Add selected
-to QDP starts immediately. With DiscoveryInbox.gs v7.4.32 installed, it saves the
-selected new Events rows in batches of up to twenty before creating Calendar
-entries in parallel groups of ten and applying approved corrections. It then runs
-one normal Pull for ID matching and refreshes public data once for the selection.
-With DiscoveryInbox.gs v7.5.0 deployed, the owner's approved imports require only a nonblank Title and valid StartDate/StartTime/EndDate/EndTime. Location, lineup, description, flyer and optional IDs may be blank; missing optional details must never prevent writing the event to Calendar. A failed optional flyer save is an explicit warning. This does not relax the qualification, factual-copy or flyer-search rules for automated recommendations above. Existing authorization, duplicate prevention, valid date/time range checks and import receipts still apply. Per-item failures retain their progress and
+The owner saves Include, Wait or Exclude. Excluded cards stay on their pages
+until Add selected to QDP, including across reloads. A submission with only
+exclusions moves them to Excluded without a Google operation. Only included
+items enter the import. With DiscoveryInbox.gs v7.5.1, the importer saves Events
+rows in batches of up to twenty and creates Calendar entries five at a time,
+pausing 500 ms between groups. Retry only throttled creates (429 or a recognized
+403 rate limit) with their original IDs after approximately 1, 2 and 4 seconds.
+Other errors stay visible. Reconcile receipts and use one Calendar Pull and
+website refresh for the completed selection.
+As in v7.5.0, the owner's approved imports require only a nonblank Title and valid StartDate/StartTime/EndDate/EndTime. Location, lineup, description, flyer and optional IDs may be blank; missing optional details must never prevent writing the event to Calendar. A failed optional flyer save is an explicit warning. This does not relax the qualification, factual-copy or flyer-search rules for automated recommendations above. Existing authorization, duplicate prevention, valid date/time range checks and import receipts still apply. Per-item failures retain their progress and
 stable Calendar creation IDs for safe retry. Initial rows stay unpublished until
 Calendar creation is confirmed. Older installations keep their existing importer until the matching Apps Script replacement is deployed. Existing Push/Pull remain direct. With DiscoveryInbox.gs v7.4.36, Add selected tracks receipt reconciliation, the Calendar Pull, live publication, and archive publication separately. Resume the same selection after an interruption; finished phases are acknowledged from the receipt. Archive Review is separate.
 

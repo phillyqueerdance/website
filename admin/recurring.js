@@ -13,29 +13,91 @@
   const input=(type,value='')=>{const x=el('input');x.type=type;x.value=value;return x;};
   const add=(day,n)=>new Date(Date.parse(day+'T12:00:00Z')+n*86400000).toISOString().slice(0,10);
   const pretty=day=>new Date(day+'T12:00:00Z').toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric',year:'numeric',timeZone:'UTC'});
-  const labels={weekly:'Weekly',fortnight:'Every other week',nth:'Monthly by weekday',last:'Monthly on the last weekday',day:'Monthly by date',custom:'Custom dates'};
+  const weekdays=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+  function frequencyLabels(first) {
+    const date=new Date(first+'T12:00Z'), known=Number.isFinite(+date);
+    const weekday=weekdays[date.getUTCDay()], day=date.getUTCDate();
+    const ordinal=['first','second','third','fourth','fifth'][Math.floor((day-1)/7)];
+    return {
+      daily:'Daily',
+      weekly:known?'Weekly on '+weekday:'Weekly',
+      nth:known?'Monthly on the '+ordinal+' '+weekday:'Monthly by weekday',
+      yearly:known?'Annually on '+date.toLocaleDateString('en-US',{timeZone:'UTC',month:'long',day:'numeric'}):'Annually',
+      weekdays:'Every weekday (Monday to Friday)',
+      fortnight:known?'Every 2 weeks on '+weekday:'Every 2 weeks',
+      day:known?'Monthly on day '+day:'Monthly by date',
+      last:known?'Monthly on the last '+weekday:'Monthly on the last weekday',
+      pattern:'Custom…',custom:'Choose individual dates'
+    };
+  }
+  function labelFrequencies(select,first,labels) {
+    const day=new Date(first+'T12:00Z').getUTCDay();
+    for(const opt of select.options){
+      if(!opt.value)continue;
+      opt.textContent=labels[opt.value];
+      if(opt.value==='weekdays')opt.disabled=day===0||day===6;
+      if(opt.value==='last')opt.disabled=!!first&&first.slice(0,7)===add(first,7).slice(0,7);
+    }
+  }
+  // Calculate from calendar dates so DST changes do not shift a night.
+  function qrsOccurs_(first, d, i, p) {
+    if(!i)return true;
+    const day=d.getUTCDay(), same=day===first.getUTCDay(), n=p.interval||1;
+    switch(p.rule){
+      case 'daily': return i%n===0;
+      case 'weekdays': return day>0 && day<6;
+      case 'yearly': return (d.getUTCFullYear()-first.getUTCFullYear())%n===0 &&
+        d.getUTCMonth()===first.getUTCMonth() && d.getUTCDate()===first.getUTCDate();
+      case 'fortnight': return i%14===0;
+      case 'weekly': {
+        const week=Math.floor((i+(first.getUTCDay()+6)%7)/7);
+        return week%n===0 && (p.weekdays ? p.weekdays.includes(day) : same);
+      }
+      case 'day': case 'nth': case 'last': {
+        const months=(d.getUTCFullYear()-first.getUTCFullYear())*12+d.getUTCMonth()-first.getUTCMonth();
+        if(months%n)return false;
+        if(p.rule==='day')return d.getUTCDate()===first.getUTCDate();
+        if(p.rule==='last')return same && new Date(+d+7*86400000).getUTCMonth()!==d.getUTCMonth();
+        return same&&Math.ceil(d.getUTCDate()/7)===Math.ceil(first.getUTCDate()/7);
+      }
+      default:return false;
+    }
+  }
   function dates(first,p){
     if(!first)return [];
-    const start=new Date(first+'T12:00Z'), count=p.end==='count'?p.count:Infinity,out=[];
-    for(let i=0,n=0;i<800&&n<count&&out.length<18;i++){
-      const day=add(first,i),d=new Date(day+'T12:00Z'),same=start.getUTCDay()===d.getUTCDay();
-      if(p.rule!=='custom'&&p.end==='until'&&p.until&&day>p.until)break;
-      if(!i||p.rule==='weekly'&&same||p.rule==='fortnight'&&i%14===0||
-        p.rule==='day'&&d.getUTCDate()===start.getUTCDate()||
-        p.rule==='nth'&&same&&Math.ceil(d.getUTCDate()/7)===Math.ceil(start.getUTCDate()/7)||
-        p.rule==='last'&&same&&day.slice(0,7)!==add(day,7).slice(0,7)){
-        n++;if(!p.skip.includes(day))out.push(day);
+    const start=new Date(first+'T12:00Z'),count=p.end==='count'?p.count:Infinity,out=[],skip=new Set(p.skip||[]);
+    if(p.rule==='custom')return [first,...(p.dates||[])].sort().slice(0,18);
+    for(let i=0,n=0;i<3660&&n<count&&out.length<18;i++){
+      const d=new Date(+start+i*86400000),day=d.toISOString().slice(0,10);
+      if(p.end==='until'&&p.until&&day>p.until)break;
+      if(qrsOccurs_(start,d,i,p)){
+        n++;if(!skip.has(day))out.push(day);
       }
     }
-    return [...new Set([...out,...p.dates])].sort().slice(0,18);
+    return [...new Set([...out,...(p.dates||[])])].sort().slice(0,18);
   }
   function editor(item,change){
     const root=el('details','','series-box apify-wide');
     let p={};try{p=JSON.parse(item.fields.SeriesPlan||'{}');}catch{}
     root.open=!!p.rule;
     const head=el('summary','Repeat event'), body=el('div','','series-grid');
-    const rule=choices([['','Does not repeat'],...Object.entries(labels)],p.rule||'');
-    const end=choices([['open','Ongoing'],['until','Through a date'],['count','After a number of dates']],p.end||'open');
+    const labels=frequencyLabels(item.fields.StartDate);
+    const rule=choices([['','Does not repeat'],...Object.entries(labels)],p.interval||p.weekdays?'pattern':p.rule||'');
+    const end=choices([['open','Never'],['until','On a date'],['count','After a number of occurrences']],p.end||'open');
+    const pattern=el('div','','series-grid series-pattern');
+    const interval=input('number',p.interval||1);interval.min=1;interval.max=99;
+    const unit=choices([['daily','Days'],['weekly','Weeks'],['monthly','Months'],['yearly','Years']],
+      ['nth','day','last'].includes(p.rule)?'monthly':p.rule||'weekly');
+    const monthly=choices(['day','nth','last'].map(k=>[k,labels[k]]),p.rule||'day');
+    const weekly=el('div','','series-checks');
+    let anchor=new Date(item.fields.StartDate+'T12:00Z').getUTCDay();
+    const days=weekdays.map((name,i)=>{
+      const box=input('checkbox');box.checked=i===anchor||!!p.weekdays?.includes(i);
+      box.setAttribute('aria-label',name);
+      const label=field(name.slice(0,3),box);label.prepend(box);weekly.append(label);
+      return box;
+    });
+    pattern.append(field('Repeat every',interval),field('Frequency',unit),field('Monthly pattern',monthly),weekly);
     const until=input('date',p.until),count=input('number',p.count||8);count.min=2;count.max=1000;
     const addDay=input('date'),removeDay=input('date'), preview=el('div','','series-dates');
     const extra=new Set(p.dates||[]),skip=new Set(p.skip||[]);
@@ -43,7 +105,7 @@
     const copy=el('div','','series-checks'),checks={};
     for(const [key,name] of [['reuseFlyer','Flyer'],['reuseDescription','Description'],['reuseLineup','Lineup & artists'],['reuseLink','Event link']]){
       const x=input('checkbox');x.checked=p[key]===true;checks[key]=x;
-      if(key==='reuseFlyer'&&item.fields.FlyerKind==='schedule'){x.disabled=true;x.checked=false;}
+      if(key==='reuseFlyer'&&(item.fields.FlyerKind==='schedule'||item.fields.ArtworkDecision==='none')){x.disabled=true;x.checked=false;}
       const label=field(name,x);label.prepend(x);copy.append(label);
     }
     const dateBox=el('div','','series-adjust');
@@ -55,22 +117,43 @@
       x.setAttribute('aria-label',label);const row=el('div');row.append(x,addBtn);dateBox.append(row);
     };
     adjust(extra,addDay,'Add date');adjust(skip,removeDay,'Skip date');
-    body.append(field('Schedule ends',end),field('Last date',until),field('Number of dates',count),dateBox,el('strong','Carry over'),copy,hint,preview);
+    body.append(pattern,field('Ends',end),field('Last date',until),field('Occurrences',count),dateBox,el('strong','Carry over'),copy,hint,preview);
     root.append(head,field('Repeats',rule),body);
     function draw(write){
       const first=item.fields.StartDate;
-      body.hidden=!rule.value;head.textContent=rule.value?'Repeats · '+labels[rule.value]:'Repeat event';
+      Object.assign(labels,frequencyLabels(first));
+      labelFrequencies(rule,first,labels);labelFrequencies(monthly,first,labels);
+      const next=new Date(first+'T12:00Z').getUTCDay();
+      if(next!==anchor){
+        if(days[anchor])days[anchor].checked=false;
+        if(days[next])days[next].checked=true;
+        anchor=next;
+      }
+      days.forEach((box,i)=>{box.disabled=anchor===i;});
+      checks.reuseFlyer.disabled=item.fields.FlyerKind==='schedule'||item.fields.ArtworkDecision==='none';
+      if(checks.reuseFlyer.disabled)checks.reuseFlyer.checked=false;
+      body.hidden=!rule.value;head.textContent=rule.value?'Repeats · '+labels[rule.value]:'Does not repeat';
+      pattern.hidden=rule.value!=='pattern';
+      weekly.hidden=unit.value!=='weekly';monthly.parentElement.hidden=unit.value!=='monthly';
       const custom=rule.value==='custom';
       end.parentElement.hidden=custom;count.parentElement.hidden=custom||end.value!=='count';
       until.parentElement.hidden=custom||end.value!=='until';removeDay.parentElement.hidden=custom;
       if(first) addDay.min=removeDay.min=until.min=add(first,1);
       const plan={rule:rule.value,end:custom?'open':end.value,count:Number(count.value),until:until.value,
         dates:[...extra].sort(),skip:custom?[]:[...skip].sort()};
+      if(rule.value==='pattern'){
+        plan.rule=unit.value==='monthly'?monthly.value:unit.value;
+        plan.interval=Number(interval.value);
+        if(unit.value==='weekly')plan.weekdays=days.flatMap((box,i)=>box.checked?[i]:[]);
+      }
       for(const [key,x] of Object.entries(checks))plan[key]=x.checked;
       preview.replaceChildren();
       if(first&&rule.value){
-        const upcoming=dates(first,plan);
-        preview.append(el('strong','Upcoming dates'),el('p',upcoming.map(pretty).join(' · ')));
+        const invalid=plan.rule==='last'&&first.slice(0,7)===add(first,7).slice(0,7) ||
+          plan.rule==='weekdays'&&[0,6].includes(anchor);
+        if(invalid)preview.append(el('p','Choose a first date that matches this repeat pattern.','series-warning'));
+        const upcoming=invalid?[]:dates(first,plan);
+        if(upcoming.length)preview.append(el('strong','Upcoming dates'),el('p',upcoming.map(pretty).join(' · ')));
         for(const [set,label] of [[extra,'Added'],[skip,'Skipped']])for(const v of set){
           if(custom&&set===skip)continue;
           preview.append(button(label+' '+v+' ×',()=>{set.delete(v);draw(true);}));
@@ -81,7 +164,12 @@
       if(write)change('SeriesPlan',rule.value?JSON.stringify(plan):'');
     }
     root.addEventListener('change',e=>{if(e.target!==addDay&&e.target!==removeDay)draw(true);});
-    root.refresh=()=>draw(false);draw(false);return root;
+    let firstDate=item.fields.StartDate;
+    root.refresh=()=>{
+      const changed=firstDate!==item.fields.StartDate;
+      firstDate=item.fields.StartDate;
+      draw(changed&&rule.value==='pattern'&&unit.value==='weekly');
+    };draw(false);return root;
   }
   function safeLink(url,label){
     try{const u=new URL(url);if(u.protocol==='https:'){const a=el('a',label);a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';return a;}}catch{}
@@ -107,7 +195,9 @@
         ['move','Move this occurrence'],['dates','Add a date'],['extend','Extend a finite series'],['schedule','Edit pattern before first occurrence'],
         ['cancel','Cancel this occurrence only'],['end','End series after date']],mode);
       const occurrence=choices(info.dates.map(e=>[e.eventId,pretty(e.day)+(e.personal?' · individual choice':'')]),eventId);
-      const when=input('date'),rule=choices(Object.entries(labels).filter(([k])=>k!=='custom'),'weekly');
+      const first=info.firstDate||info.dates?.[0]?.day||info.day,labels=frequencyLabels(first);
+      const when=input('date'),rule=choices(Object.entries(labels).filter(([k])=>!['custom','pattern'].includes(k)),'weekly');
+      labelFrequencies(rule,first,labels);
       area.className='series-grid';area.append(field('Selected occurrence',occurrence),field('Action',select),field('Date',when),field('Repeats',rule));
       let pending=null,serial=0;
       const preview=button('Preview changes',async()=>{

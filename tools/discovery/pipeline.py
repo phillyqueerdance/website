@@ -13,6 +13,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -49,6 +50,19 @@ def write_json(path, value):
 def chunks(values, size):
     for offset in range(0, len(values), size):
         yield values[offset:offset + size]
+
+
+def missing_descriptions(review):
+    missing = []
+    for index, candidate in enumerate(review.get('candidates', [])):
+        fields = candidate.get('fields') or {}
+        choices = (fields.get('Description'), candidate.get('description'), candidate.get('Description'))
+        if not any(isinstance(v, str) and v.strip() and not re.fullmatch(
+                r'(?:hold|wait(?:ing)?|tba|tbd|n/a|unknown|pending|none|[-–—])[.! ]*', v.strip(), re.I)
+                and not re.match(r'^(?:hold|wait(?:ing)?)\b\s*[:–—-]', v.strip(), re.I)
+                and not re.search(r'https?://', v, re.I) for v in choices):
+            missing.append(index)
+    return missing
 
 
 class Pipeline:
@@ -364,7 +378,10 @@ class Pipeline:
         payload = {'runId': self.run_id, 'posts': self.data['inputs']['posts'], 'media': self.data['media'],
                    'venues': {key: {k: v for k, v in value.items() if k != 'next'} for key, value in venues.items()},
                    'searchPlan': search_plan(venues), 'noKeywordFiltering': True,
-                   'reviewContract': {'editionFacts':'Keep a key, date, title, location, lineup and sources for each possible event in each new post, even unchanged listings.',
+                   'reviewContract': {
+                    'descriptions': 'Write lively, original, fact-based public copy for every candidate, including HOLD, waiting and undated leads. Put gaps only in review notes. Check missingDescriptions after matching.',
+                    'sharedArtwork': 'For a verified schedule, identify each night actually pictured. Supply kind schedule and candidateIndices or individual candidateIndex entries for all of them. Never match by venue alone.',
+                    'editionFacts':'Keep a key, date, title, location, lineup and sources for each possible event in each new post, even unchanged listings.',
                     'artworkChecks':'For each matched edition and post, record key, eventId, current flyer URL (empty if none), outcome and correctionIndex for distinct artwork.',
                     'postReviews': 'One per new post: key, captionReviewed, flyerOutcome, reviewedSheets, fullResolutionVisuals, acknowledgedUnavailable.',
                     'corrections': 'Combine factual changes and artwork for the same event. Every distinct design can share its correctionIndex. Admin groups sources by EventID.',
@@ -422,11 +439,12 @@ class Pipeline:
             facts = self.review_facts(review)
             snapshots = [self.api('match', {'facts': group}) for group in chunks(facts, 50)]
             snapshot = merge_matches(snapshots)
+            snapshot['missingDescriptions'] = missing_descriptions(review)
             snapshot['artworkComparisons']=compare_sources(snapshot,self.directory,self.metrics)
             self.data['review']['matching'] = snapshot
             write_json(self.directory / 'matching.json', snapshot)
         self.save()
-        return {'matching': str(self.directory / 'matching.json'), 'complete': snapshot.get('matchingComplete', False)}
+        return {'matching': str(self.directory / 'matching.json'), 'missingDescriptions': snapshot['missingDescriptions'], 'complete': snapshot.get('matchingComplete', False)}
 
     def selected_items(self, selection, payload):
         if 'recoveryId' in selection:
@@ -442,6 +460,16 @@ class Pipeline:
             return [item for item in payload['items'] if item.get('_review', {}).get('kind') == 'recovery' and
                     item['_review']['recoveryId'] == job['id'] and item['_review']['index'] in selection['targetIds'] and
                     (item['kind'] != 'correction' or item['fields'].get('FlyerDesign') == selection['visualId'])]
+        if 'candidateIndices' in selection:
+            indices = selection['candidateIndices']
+            if (selection.get('kind') != 'schedule' or not isinstance(indices, list) or not indices or
+                    not all(type(i) is int and i >= 0 for i in indices) or 'candidateIndex' in selection or 'correctionIndex' in selection):
+                raise ValueError('Choose the exact candidate indices shown on this verified schedule.')
+            matched = [item for item in payload['items'] if item.get('_review', {}).get('kind') == 'candidate'
+                       and item['_review']['index'] in indices]
+            if len(matched) != len(set(indices)):
+                raise ValueError('Check the schedule against the candidate list before saving.')
+            return matched
         target = {'kind': 'candidate', 'index': selection['candidateIndex']} if 'candidateIndex' in selection else {'kind': 'correction', 'index': selection['correctionIndex']}
         return [item for item in payload['items'] if item.get('_review') == target and
                 (item['kind'] != 'correction' or item['fields'].get('FlyerDesign') == selection['visualId'])]
@@ -462,6 +490,8 @@ class Pipeline:
         full = {v for r in review.get('postReviews', []) for v in r.get('fullResolutionVisuals', [])}
         progress = self.state['progress'].setdefault('flyers', {})
         saved_posts, frame_posts = set(), set()
+        # Only explicitly verified bindings share the same saved calendar image.
+        schedules = {}
         for selection in review.get('flyers', []):
             visual = visuals.get(selection.get('visualId'))
             if not visual or visual['visualId'] not in full or selection.get('verified') is not True:
@@ -476,6 +506,10 @@ class Pipeline:
                 asset = next((a for a in media['assets'] if any(i['visualId'] == visual['visualId'] for i in a.get('images', []))), None)
                 if not asset: raise ValueError('The selected visual has no source association.')
                 if visual['kind'] == 'frame': frame_posts.add(asset['postKey'])
+                shared = selection.get('kind') == 'schedule'
+                if shared and not saved:
+                    saved = schedules.get(visual['sha256'])
+                    if saved: progress[receipt_key] = saved
                 if not saved:
                     try:
                         if visual['kind'] == 'frame':
@@ -493,9 +527,14 @@ class Pipeline:
                         saved['fromVideo'] = visual['kind'] == 'frame'; progress[receipt_key] = saved; self.save()
                     except (RuntimeError, ValueError) as error:
                         self.state.setdefault('flyerErrors', []).append({'id': identity, 'error': str(error), 'fromVideo': visual['kind'] == 'frame'})
+                        if visual['kind'] != 'frame' and not item['fields'].get('Flyer_URL') and not item['fields'].get('RawFlyerURL'):
+                            item['fields']['RawFlyerURL'] = asset['url']
+                            item['fields']['FlyerKind'] = selection.get('kind') or 'event'
+                            if item['kind'] == 'correction': item['changes']['flyer'] = asset['url']
                         item['readiness'] = 'waiting: flyer preservation unconfirmed'
                         item['note'] = (item.get('note', '') + '\nFlyer identified; preservation unconfirmed: ' + str(error)).strip()
                         self.save(); continue
+                if shared: schedules[visual['sha256']] = saved
                 fields=item['fields']
                 kind=selection.get('kind') or 'event'
                 if kind not in ('event','series','schedule'):
@@ -504,7 +543,8 @@ class Pipeline:
                 if item['kind']=='event' and fields.get('FlyerDesign') and fields.get('Flyer_URL') and item.get('_newDesign'):
                     options=json.loads(fields.get('FlyerOptions') or '[]')
                     if visual['visualId']!=fields['FlyerDesign'] and not any(o['id']==visual['visualId'] for o in options):
-                        options.append({'id':visual['visualId'],'url':saved['url'],'kind':kind})
+                        options.append({'id':visual['visualId'],'url':saved['url'],'kind':kind,
+                                        'raw':asset['url'] if visual['kind']!='frame' else ''})
                     fields['FlyerOptions']=json.dumps(options)
                     continue
                 item['_newDesign']=visual['visualId']
@@ -545,6 +585,9 @@ class Pipeline:
             return self.report()
         review = review if review is not None else self.data.get('review')
         if review is None: raise ValueError('A completed AI review is required.')
+        missing = missing_descriptions(review)
+        if missing:
+            raise ValueError('Write engaging public descriptions for these candidate indices, including HOLD leads, before delivery: ' + str(missing))
         self.restore_media(review)
         venues = active_venues(self.data['venues'])
         self.data['review'] = review; self.save()

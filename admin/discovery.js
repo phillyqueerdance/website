@@ -1,9 +1,9 @@
 import {REVIEW_FIELDS} from './apify-workbook.js?v=20261120-daily-1';
-import {downloadReview} from './discovery-export.js?v=20261123-1';
+import {downloadReview} from './discovery-export.js?v=20270101-1';
 
 const el = Object.fromEntries(['items','status','count','view','query','refresh','previous','next','page','add','selection','run-status','coverage','export','toast','account-checks','check-date','storage-alert'].map(id => [id, document.getElementById(id)]));
 const dirty = new Map(), saving = new Map(), cards = new Map();
-let rows = [], offset = 0, total = 0, busy = 0, selected = 0, viewGeneration = 0;
+let rows = [], offset = 0, total = 0, busy = 0, selected = 0, excluding = 0, viewGeneration = 0;
 let listingsJob = null, toastTimer, searchTimer, coverageRaw = '{}';
 const fieldLabels = {description:'Description', lineup:'Lineup', start:'Start time', end:'End time', flyer:'Flyer'};
 const decisionLabels = {INCLUDE:'Included · saved', WAIT:'Waiting · saved', EXCLUDE:'Excluded · saved'};
@@ -67,13 +67,17 @@ async function request(action, data = {}) {
     throw error;
   } finally { clearTimeout(timeout); }
 }
+function setCounts(counts) {
+  selected=counts.selected || 0;
+  excluding=counts.excluding || 0;
+}
 function controls() {
-  el.add.disabled = !!busy || saving.size > 0 || selected === 0;
+  el.add.disabled = !!busy || saving.size > 0 || (selected === 0 && excluding === 0);
   el.refresh.disabled = el.export.disabled = !!busy;
   el.view.disabled = el.query.disabled = !!busy;
   el.previous.disabled = !!busy || offset === 0;
   el.next.disabled = !!busy || offset + 25 >= total;
-  el.selection.textContent = selected + ' selected';
+  el.selection.textContent = selected + ' selected' + (excluding ? ' · '+excluding+' to exclude' : '');
   for (const ui of cards.values()) {
     const disabled = !!busy || saving.has(ui.item.id) || locked(ui.item);
     ui.save.disabled = disabled;
@@ -109,7 +113,12 @@ function save(ui, {decision, notify = false} = {}) {
   if(decision==='INCLUDE' && item.fields.SeriesPlan){
     try{
       const p=JSON.parse(item.fields.SeriesPlan);
-      if(!item.fields.StartDate || (p.rule==='custom'&&!p.dates?.length) ||
+      const first=item.fields.StartDate,date=new Date(first+'T12:00Z');
+      if(!first || (p.rule==='last'&&date.getUTCMonth()===new Date(+date+7*86400000).getUTCMonth()) ||
+        (p.rule==='weekdays'&&[0,6].includes(date.getUTCDay())) ||
+        (p.weekdays&&!p.weekdays.includes(date.getUTCDay())) ||
+        (p.interval!==undefined&&(!Number.isInteger(p.interval)||p.interval<1||p.interval>99)) ||
+        (p.rule==='custom'&&!p.dates?.length) ||
         p.end==='until'&&(!p.until||p.until<=item.fields.StartDate) ||
         p.end==='count'&&(!Number.isInteger(p.count)||p.count<2)) throw Error();
     }catch{cardMessage(ui,'Check the repeat dates before including this series.','error',true);return Promise.reject(Error('Invalid series dates.'));}
@@ -156,7 +165,7 @@ function save(ui, {decision, notify = false} = {}) {
       const done = unchanged ? (decision ? decisionLabels[decision] : 'Edits saved') : 'Saved. Your newer edits still need saving.';
       cardMessage(ui, done, unchanged ? 'success' : 'info', notify);
       comparisonNote(ui);
-      if(result.counts) selected=result.counts.selected || 0;
+      if(result.counts) setCounts(result.counts);
       else await refreshSummary();
     } catch (error) {
       if (decision) item.decision = ui.savedDecision;
@@ -170,7 +179,7 @@ function save(ui, {decision, notify = false} = {}) {
   const finish = () => {
     if (saving.get(item.id) === operation) saving.delete(item.id);
     controls();
-    if(overlapCounts && !saving.size){overlapCounts=false;const gen=viewGeneration;void request('counts').then(r=>{if(!saving.size&&gen===viewGeneration){selected=r.counts.selected||0;controls();}}).catch(()=>{});}
+    if(overlapCounts && !saving.size){overlapCounts=false;const gen=viewGeneration;void request('counts').then(r=>{if(!saving.size&&gen===viewGeneration){setCounts(r.counts);controls();}}).catch(()=>{});}
     if(reloadDates && !saving.size && !dirty.size && !busy) {reloadDates=false;void load().catch(()=>{});}
   };
   operation.then(finish, finish);
@@ -185,20 +194,59 @@ function saveOnChange(ui) {
     ui.editTimer = setTimeout(() => save(ui).catch(() => {}), 300);
   } else save(ui).catch(() => {});
 }
+// Native selects keep the same interaction on desktop and iPhone. Add the
+// review's exact minute to the menu without changing the source value on load.
+const clockTimes=Array.from({length:288},(_,i)=>String(Math.floor(i/12)).padStart(2,'0')+':'+String(i%12*5).padStart(2,'0'));
+function clockOption(time) {
+  const [hour,minute]=time.split(':');
+  const label=!time?'Choose time':/^\d\d:\d\d$/.test(time)?(+hour%12||12)+':'+minute+(+hour<12?' AM':' PM'):time;
+  const option=node('option',label);option.value=time;return option;
+}
+function setTimeOptions(select, value) {
+  const current=QDPEventTime.minute(value).split('T').pop();
+  // A page can have 50 or more selects. Build the full menu on first use.
+  if(!select.dataset.clock){
+    select.dataset.clock='compact';
+    const expand=()=>{
+      if(select.dataset.clock==='compact')fillTimeOptions(select,select.value);
+    };
+    for(const event of ['focus','pointerdown','touchstart','keydown'])select.addEventListener(event,expand);
+  }
+  if(select.dataset.clock==='full')fillTimeOptions(select,current);
+  else {select.replaceChildren(clockOption(current));select.value=current;}
+}
+function fillTimeOptions(select,current) {
+  const values=clockTimes.slice();
+  if(current&&!values.includes(current)){values.push(current);values.sort();}
+  select.replaceChildren(clockOption(''),...values.map(clockOption));
+  select.value=current;select.dataset.clock='full';
+}
 function field(ui, definition) {
   const label = node('label', definition.label, 'field' + (definition.wide ? ' apify-wide' : ''));
-  const input = node(definition.type === 'textarea' ? 'textarea' : definition.type === 'yes-no' ? 'select' : 'input');
-  if (input.tagName === 'SELECT') for (const value of ['', 'Yes', 'No']) {
-    const option = node('option', value || 'Unspecified'); option.value = value; input.append(option);
-  }
-  else if (input.tagName === 'INPUT') input.type = ['date','time'].includes(definition.type) ? definition.type : 'text';
   const value = ui.item.fields[definition.name] || '';
-  if (input.type === 'time') QDPEventTime.set(input, value);
-  else input.value = value;
+  const time=definition.type==='time';
+  const input = node(definition.type === 'textarea' ? 'textarea' : time||definition.type === 'yes-no' ? 'select' : 'input');
+  if(time)setTimeOptions(input,value);
+  else {
+    if (input.tagName === 'SELECT') for (const choice of ['', 'Yes', 'No']) {
+      const option = node('option', choice || 'Unspecified'); option.value = choice; input.append(option);
+    }
+    else if (input.tagName === 'INPUT') input.type = definition.type==='date' ? 'date' : 'text';
+    input.value = value;
+    if(value && !input.value){input.type='text';input.value=value;}
+  }
   input.setAttribute('aria-label', definition.label + ' · ' + title(ui.item));
-  if (ui.item.fields[definition.name] && !input.value) { input.type = 'text'; input.value = ui.item.fields[definition.name]; }
-  input.addEventListener('input', () => { ui.edits.fields[definition.name] = ui.item.fields[definition.name] = input.value; markDirty(ui); });
-  input.addEventListener('change', () => saveOnChange(ui));
+  if(definition.name==='RawFlyerURL')ui.rawFlyer=input;
+  const update=()=>{
+    ui.edits.fields[definition.name] = ui.item.fields[definition.name] = input.value;
+    markDirty(ui);
+  };
+  input.addEventListener('input', update);
+  input.addEventListener('change', () => {
+    if(input.value!==ui.item.fields[definition.name])update();
+    if(definition.name==='RawFlyerURL'&&ui.eventArt){pendingGallery(ui,ui.eventArt);controls();}
+    saveOnChange(ui);
+  });
   label.append(input);
   return label;
 }
@@ -212,12 +260,18 @@ function timeLabel(value) {
   try { return new Intl.DateTimeFormat('en-US', {weekday:'short', month:'short', day:'numeric', hour:'numeric', minute:'2-digit', timeZone:'America/New_York', timeZoneName:'short'}).format(new Date(value)); }
   catch { return value; }
 }
-function flyer(url, label) {
+function flyer(url, label, original) {
   const figure = node('figure', '', 'discovery-flyer');
   const image = node('img'); image.alt = label; image.loading = 'lazy'; image.referrerPolicy = 'no-referrer';
-  image.src = '/admin/flyer?url=' + encodeURIComponent(url);
+  const previewURL=value=>'/admin/flyer?url='+encodeURIComponent(value);
+  let fallback=original && original!==url ? original : '';
   const caption = node('figcaption', 'Flyer preview unavailable. Open the URL to view it.'); caption.hidden = true;
-  image.addEventListener('error', () => { image.hidden = true; caption.hidden = false; });
+  image.addEventListener('error', () => {
+    if(fallback){const next=fallback;fallback='';image.src=previewURL(next);return;}
+    image.hidden=true;caption.hidden=false;
+    const open=link('Open original image',original||url);if(open)caption.replaceChildren(node('span','Preview unavailable. '),open);
+  });
+  image.src=previewURL(url);
   figure.append(image, caption);
   return figure;
 }
@@ -262,65 +316,77 @@ function choiceButton(ui,preview,action) {
   return button;
 }
 function pendingGallery(ui,media) {
-  const {item}=ui, f=item.fields;
-  if(!f.FlyerOptions||locked(item))return false;
+  const {item}=ui, f=item.fields, primary=f.Flyer_URL||f.RawFlyerURL||item.changes.flyer;
+  media.replaceChildren();ui.gallery=[];
   const ignored=new Set((f.IgnoredDesigns||'').split(',').filter(Boolean));
-  const options=[{url:f.Flyer_URL,id:f.FlyerDesign||item.id,kind:f.FlyerKind}];
-  try{options.push(...JSON.parse(f.FlyerOptions));}catch{return false;}
-  const seen=new Set(), choices=options.filter(o=>{
-    if(!o.url||seen.has(o.url)||(o.url!==f.Flyer_URL&&ignored.has(o.id)))return false;
+  const options=[{url:primary,id:f.FlyerDesign||item.id,kind:f.FlyerKind,raw:f.RawFlyerURL||'',saved:!!f.Flyer_URL}];
+  try{options.push(...JSON.parse(f.FlyerOptions||'[]'));}catch{ /* Keep the primary image. */ }
+  const seen=new Set(),choices=options.filter(o=>{
+    if(!o?.url||seen.has(o.url)||(o.url!==primary&&ignored.has(o.id)))return false;
     seen.add(o.url);return true;
   });
-  if(choices.length<2)return false;
-  const gallery=node('div','','discovery-flyers');
-  ui.gallery=[];
+  if(!choices.length){
+    media.append(node('p','No flyer available.','apify-muted'));return;
+  }
+  const activeURL=()=>item.fields.ArtworkDecision==='none'?null:(item.fields.Flyer_URL||item.fields.RawFlyerURL||item.changes.flyer||'');
   const sync=()=>{
     for(const {url,button,dismiss} of ui.gallery){
-      const active=url===item.fields.Flyer_URL;
-      button.setAttribute('aria-pressed',String(active));dismiss.hidden=active;
+      const active=url===activeURL();
+      button.setAttribute('aria-pressed',String(active));
+      if(dismiss)dismiss.hidden=active||choices.length===1;
     }
   };
-  choices.forEach((choice,i)=>{
-    const label='Flyer '+(i+1),button=choiceButton(ui,flyer(choice.url,label),'Use flyer '+(i+1));
-    button.addEventListener('click',async()=>{
-      if(choice.url===item.fields.Flyer_URL)return;
-      const values={Flyer_URL:choice.url,FlyerDesign:choice.id||'',FlyerKind:choice.kind||'event'};
-      const refreshSeries=item.fields.FlyerKind==='schedule'||values.FlyerKind==='schedule';
-      if(values.FlyerKind==='schedule'&&item.fields.SeriesPlan){
-        values.SeriesPlan=JSON.stringify({...JSON.parse(item.fields.SeriesPlan),reuseFlyer:false});
-      }
-      Object.assign(ui.edits.fields,values);Object.assign(item.fields,values);
-      markDirty(ui);sync();
-      try {
-        await save(ui,{notify:true});
-        if(refreshSeries){await flushEdits();await load();}
-      }catch{ /* The save or refresh shows the error. */ }
+  async function choose(choice){
+    const values={ArtworkDecision:choice?'use':'none',FlyerScope:choice?'':'No flyer'};
+    if(choice)Object.assign(values,{
+      Flyer_URL:choice.saved===false?'':choice.url,RawFlyerURL:choice.saved===false?choice.url:choice.raw||'',
+      FlyerDesign:choice.id||'',FlyerKind:choice.kind||'event'
     });
+    if((!choice||choice.kind==='schedule') && item.fields.SeriesPlan){
+      values.SeriesPlan=JSON.stringify({...JSON.parse(item.fields.SeriesPlan),reuseFlyer:false});
+    }
+    Object.assign(ui.edits.fields,values);Object.assign(item.fields,values);
+    if(ui.rawFlyer)ui.rawFlyer.value=item.fields.RawFlyerURL||'';
+    ui.seriesEditor?.refresh();
+    markDirty(ui);sync();
+    try{await save(ui,{notify:true});}catch{ /* Keep edits visible for retry. */ }
+  }
+  choices.forEach((choice,i)=>{
+    const label=choice.kind==='schedule'?'Temporary schedule':choice.kind==='series'?'Series flyer':'Event flyer';
+    const caption=choices.length===1 ? label : 'Flyer '+(i+1)+' · '+label;
+    const preview=flyer(choice.url,caption,choice.raw);
+    media.append(link(caption,choice.url)||node('span',caption));
+    if(locked(item)){media.append(preview);return;}
+    const button=choiceButton(ui,preview,choices.length===1?'Use this flyer':'Use flyer '+(i+1));
+    button.addEventListener('click',()=>choose(choice));
     const dismiss=node('button','Dismiss this design','discovery-button');dismiss.type='button';
     dismiss.addEventListener('click',async()=>{
-      if(choice.url===item.fields.Flyer_URL)return;
+      if(choice.url===activeURL())return;
       ignored.add(choice.id);
       ui.edits.fields.IgnoredDesigns=item.fields.IgnoredDesigns=[...ignored].join(',');
       markDirty(ui);
-      try{await save(ui,{notify:true});await flushEdits();await load();}catch{ /* Displayed by save or load. */ }
+      try{await save(ui,{notify:true});pendingGallery(ui,media);controls();}catch{ /* Displayed by save. */ }
     });
     ui.gallery.push({button,dismiss,url:choice.url});
-    gallery.append(link(label,choice.url)||node('span',label),button,dismiss);
+    media.append(button,dismiss);
   });
-  sync();media.append(gallery);
-  return true;
+  if(!locked(item)){
+    const none=node('button','Use no flyer','discovery-button discovery-no-flyer');none.type='button';
+    none.addEventListener('click',()=>choose(null));ui.gallery.push({button:none,url:null});
+    media.append(none);sync();
+  } else if(!activeURL())media.append(node('span','No flyer selected.'));
 }
 function correctionFlyers(ui) {
-  const {item}=ui,current=ui.current?.fields?.flyer;
-  const proposed=item.changes.flyer ?? (item.fields.Flyer_URL || item.fields.RawFlyerURL);
+  const {item}=ui,current=(ui.current||item.baseline)?.fields?.flyer;
+  const proposed=item.changes.flyer || item.fields.Flyer_URL || item.fields.RawFlyerURL;
   const options=(item.flyerChoices||[]).filter(o=>o.url && o.url!==current);
-  if(proposed && proposed!==current && !options.some(o=>o.url===proposed))options.push({url:proposed});
+  if(proposed && proposed!==current && !options.some(o=>o.url===proposed))options.push({url:proposed,kind:item.fields.FlyerKind,raw:item.fields.RawFlyerURL});
   const canChoose=ui.flyerCheckbox && options.length && !locked(item) &&
     (item.members || options.length>1 || Object.keys(item.changes).some(k=>k!=='flyer'));
   ui.gallery=[];
   ui.flyers.replaceChildren();
   function addPreview(url,label,choice,action) {
-    const preview=flyer(url,label);
+    const preview=flyer(url,label,choice?.raw);
     const heading=link(label,url,'discovery-listing-link') || node('span',label);
     ui.flyers.append(heading);
     if(canChoose) {
@@ -431,19 +497,29 @@ function correctionEditor(ui) {
     ui.currentCells.set(key, currentValue); current.append(currentValue);
     proposed.append(node('p', isRecommended ? 'Recommended change' : 'Your change', 'discovery-column-label'));
     const long = ['description','lineup','PhotoURLs'].includes(key) || ['long','textarea'].includes(definition.type);
-    const input = node(long ? 'textarea' : 'input');
-    inputs.set(key,input);
-    input.setAttribute('aria-label', 'Proposed ' + label + ' · ' + title(item));
-    input.maxLength = definition.maxLength || 50000;
-    if (key === 'start' || key === 'end') {
-      input.type = 'datetime-local';
-      QDPEventTime.set(input, value);
-    } else {
-      if (key === 'flyer' || definition.type === 'url') input.type = 'url';
-      else if (['date','time'].includes(definition.type)) input.type = definition.type;
-      if (input.type === 'time') QDPEventTime.set(input, value);
-      else input.value = value || '';
+    const combined=key==='start' || key==='end', time=combined||definition.type==='time';
+    const input=node(time?'select':long?'textarea':'input');
+    const day=combined?node('input'):null;
+    const accessible='Proposed ' + label + ' · ' + title(item);
+    input.setAttribute('aria-label',accessible);
+    if(day){
+      day.type='date';
+      day.setAttribute('aria-label',accessible.replace(' time ·',' date ·'));
+      day.className='discovery-picker-date';
     }
+    if(!time){
+      input.maxLength = definition.maxLength || 50000;
+      if(key==='flyer'||definition.type==='url')input.type='url';
+      else if(definition.type==='date')input.type='date';
+    }
+    const setValue=raw=>{
+      if(day)day.value=QDPEventTime.minute(raw).split('T')[0];
+      if(time)setTimeOptions(input,raw);
+      else input.value=raw||'';
+    };
+    const readValue=()=>day ? (day.value&&input.value ? day.value+'T'+input.value : '') : input.value;
+    inputs.set(key,setValue);
+    setValue(value);
     if(key==='flyer'){ui.flyerCheckbox=checkbox;ui.flyerInput=input;}
     const variants=item.alternatives?.[key];
     if(variants?.length>1) {
@@ -458,21 +534,22 @@ function correctionEditor(ui) {
       picker.addEventListener('change',()=>{
         if(picker.value===''){sync();return;}
         const next=variants[Number(picker.value)];
-        if(input.type==='datetime-local')QDPEventTime.set(input,next);else input.value=next;
+        setValue(next);
         ui.edits.changes[key]=item.changes[key]=next;markDirty(ui);saveOnChange(ui);
       });
-      input.addEventListener('input',()=>{picker.value='';});
+      for(const control of [day,input])control?.addEventListener('input',()=>{picker.value='';});
       sync();proposed.append(node('p',variants.length+' different suggestions','discovery-variant-count'),picker);
     }
+    if(day)proposed.append(day);
     proposed.append(input);
     checkbox.addEventListener('change', () => {
-      if (checkbox.checked && !Object.hasOwn(item.changes,key)) ui.edits.changes[key] = item.changes[key] = input.value;
+      if (checkbox.checked && !Object.hasOwn(item.changes,key)) ui.edits.changes[key] = item.changes[key] = readValue();
       item.selectedFields = checkbox.checked ? [...new Set([...item.selectedFields, key])] : item.selectedFields.filter(field => field !== key);
       if(key==='flyer')syncFlyerChoice(ui);
       saveSelection(ui);
     });
-    input.addEventListener('input', () => {
-      ui.edits.changes[key] = item.changes[key] = input.value;
+    const update = () => {
+      ui.edits.changes[key] = item.changes[key] = readValue();
       if (key === 'flyer') {
         if(ui.scope){
           ui.scope.input.value=ui.edits.fields.FlyerScope=item.fields.FlyerScope='This occurrence';
@@ -482,8 +559,14 @@ function correctionEditor(ui) {
         ui.flyerTimer = setTimeout(() => correctionFlyers(ui), 300);
       }
       markDirty(ui);
-    });
-    input.addEventListener('change', () => saveOnChange(ui));
+    };
+    for(const control of [day,input])if(control){
+      control.addEventListener('input',update);
+      control.addEventListener('change',()=>{
+        if(readValue()!==item.changes[key])update();
+        saveOnChange(ui);
+      });
+    }
     columns.append(current, proposed); row.append(heading, columns); parent.append(row);
   }
   for (const key of recommended) if (Object.hasOwn(item.changes,key)) appendChange(key,item.changes[key],editor,{},true);
@@ -493,9 +576,7 @@ function correctionEditor(ui) {
       const key = definition.key;
       if (recommended.has(key)) continue;
       if (inputs.has(key) && !Object.hasOwn(item.changes,key)) {
-        const input = inputs.get(key);
-        if (['time','datetime-local'].includes(input.type)) QDPEventTime.set(input, ui.current.fields[key]);
-        else input.value = ui.current.fields[key] || '';
+        inputs.get(key)(ui.current.fields[key]);
       }
       appendChange(key,Object.hasOwn(item.changes,key) ? item.changes[key] : ui.current.fields[key],otherFields,definition);
     }
@@ -607,13 +688,14 @@ function card(item) {
   ui.error = node('p', item.error || '', 'discovery-notice discovery-error'); ui.error.hidden = !item.error;
   article.append(ui.error);
   const layout = node('div', '', 'apify-review-layout'), media = node('div', '', 'apify-media');
-  const image = item.fields.Flyer_URL || item.fields.RawFlyerURL || item.changes.flyer;
-  if (image && item.kind === 'event' && !item.fields.FlyerOptions) media.append(flyer(image, title(item) + ' flyer'));
   const source = item.sourceUrl || item.fields.Instagram_URL || item.fields.Event_URL;
   for(const url of item.sources?.length?item.sources:[source]) {
     const sourceBox=link(url,url,'discovery-url');if(sourceBox)media.append(sourceBox);
   }
-  if (item.kind==='event' && item.fields.FlyerOptions && !pendingGallery(ui,media) && image) media.append(flyer(image,title(item)+' flyer'));
+  if(item.kind==='event'){
+    ui.eventArt=node('div','','discovery-flyers');
+    pendingGallery(ui,ui.eventArt);media.append(ui.eventArt);
+  }
   if (item.kind === 'correction') {
     ui.flyers = node('div', '', 'discovery-flyers');
     media.append(ui.flyers);
@@ -626,7 +708,7 @@ function card(item) {
   if(globalThis.QDPSeries) {
     const edit=(key,value)=>{ui.edits.fields[key]=item.fields[key]=value;markDirty(ui);saveOnChange(ui);};
     if(item.kind==='event'){
-      const editor=globalThis.QDPSeries.editor(item,edit);
+      const editor=ui.seriesEditor=globalThis.QDPSeries.editor(item,edit);
       ui.editor.append(editor);
       ui.editor.addEventListener('change',e=>{if(!editor.contains(e.target))editor.refresh();});
     }
@@ -721,7 +803,7 @@ async function refreshSummary() {
   const data = await request('bootstrap');
   summaryRevision=data.runRevision||'';
   renderChecks(data.profileCheck,data.storage);
-  selected = data.counts.selected || 0;
+  setCounts(data.counts);
   const run = data.runs[0];
   el['run-status'].textContent = run ? 'Latest review · ' + dateLabel(run.day) + ' · ' + run.status.replace(/[_-]/g, ' ') : 'Your saved backlog is ready.';
   renderCoverage(data.checkpoint?.value?.coverage || run?.data?.coverage || {});
@@ -741,7 +823,7 @@ async function load(refreshCoverage=false) {
     el.count.textContent = total + ' ' + el.view.options[el.view.selectedIndex].text.toLowerCase() + ' item' + (total === 1 ? '' : 's');
     el.page.textContent = total ? (offset + 1) + '–' + Math.min(offset + 25, total) + ' of ' + total : 'No items';
     void loadComparisons().catch(() => {});
-    if(!summaryLoaded||refreshCoverage||(data.runRevision!=null && summaryRevision!==data.runRevision)){await refreshSummary();summaryLoaded=true;} else if(data.counts)selected=data.counts.selected||0;
+    if(!summaryLoaded||refreshCoverage||(data.runRevision!=null && summaryRevision!==data.runRevision)){await refreshSummary();summaryLoaded=true;} else if(data.counts)setCounts(data.counts);
     status('', 'info', false);
   } catch (error) { status('Could not load the inbox: ' + error.message, 'error'); throw error; }
   finally { busy--; el.items.setAttribute('aria-busy', 'false'); controls(); }
@@ -759,8 +841,13 @@ async function action(button, label, work) {
 }
 el.add.addEventListener('click', () => action(el.add, 'Adding selected items…', async () => {
   await flushEdits();
-  const selection = await request('selected'), ids = new Set(), errors = [], warnings = [], completed = new Set(), calendar = [];
-  if (!selection.items.length) { await refreshSummary(); status('No saved Include selections are ready to add.', 'info'); return; }
+  const selection = await request('selected',{applyExclusions:true}), ids = new Set(), errors = [], warnings = [], completed = new Set(), calendar = [];
+  offset=0;
+  if (!selection.items.length) {
+    await load(true);
+    status(selection.excluded ? 'Exclusions applied. No events added.' : 'No saved Include selections are ready to add.', 'info');
+    return;
+  }
   const options = await request('import-options');
   const batchSize = options.phased ? 20 : 5;
   const collect = (data, preparing = false) => {
@@ -793,7 +880,7 @@ el.add.addEventListener('click', () => action(el.add, 'Adding selected items…'
       if(outcome.processing) await new Promise(resolve=>setTimeout(resolve,2500));
     } while(outcome.pending);
   }
-  await load();
+  await load(true);
   status(completed.size + ' item(s) completed.' + (errors.length ? '\n' + errors.length + ' need attention:\n' + [...new Set(errors)].join('\n') : '') + (warnings.length ? '\n' + [...new Set(warnings)].join('\n') : '') + (options.notice ? '\n' + options.notice : ''), errors.length ? 'error' : 'success');
 }));
 el.refresh.addEventListener('click', () => action(el.refresh, 'Refreshing inbox…', async () => {

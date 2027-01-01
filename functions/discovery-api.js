@@ -1,7 +1,7 @@
 import {latestProfileCheck} from './discovery-profiles.js';
 import {performanceAction, PERFORMANCE_ACTIONS} from './discovery-performance.js';
 import { verifyAccess, requestAppsScriptAdmin } from './admin/api.js';
-import {database,meta,setMeta,stage,listItems,saveItem,reserveBudget,today,now,TASK_ACTIONS,reviewCounts,reviewUnitSQL,versionsSQL,importReviews,selectedReviews} from './discovery-store.js';
+import {database,meta,setMeta,stage,listItems,saveItem,reserveBudget,today,now,TASK_ACTIONS,reviewCounts,reviewUnitSQL,versionsSQL,importReviews,selectedReviews,applyExclusions} from './discovery-store.js';
 
 const response=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'private, no-store','X-Robots-Tag':'noindex, nofollow','X-Content-Type-Options':'nosniff'}});
 async function bodyJSON(request) {
@@ -39,6 +39,15 @@ async function bootstrap(db,isTask) {
   ]);
   return {profileCheck,storage:storage?.value,runRevision:runs.results[0]?[runs.results[0].id,runs.results[0].updated_at].join('|'):'',config:config?.value||{},checkpoint,runs:runs.results.map(r=>({...r,data:JSON.parse(r.data)})),counts};
 }
+function importFields(item) {
+  const f=item.fields;
+  if(item.kind!=='event')return f;
+  if(f.ArtworkDecision==='none')return {...f,Flyer_URL:'',RawFlyerURL:'',FlyerScope:'No flyer'};
+  // A public source URL is not a receipt for a file in QDP's Drive folder.
+  if(f.Flyer_URL&&!/^https:\/\/drive\.google\.com\//i.test(f.Flyer_URL))
+    return {...f,RawFlyerURL:f.Flyer_URL,Flyer_URL:''};
+  return f;
+}
 async function importSelected(context,db,body) {
   const phase=body.phase||'complete';
   if(!['sheet','calendar','complete'].includes(phase))throw new Error('Choose a valid import phase.');
@@ -49,6 +58,10 @@ async function importSelected(context,db,body) {
   if([...byId.values()].some(({item})=>item.fields.SeriesPlan ||
     item.selectedFields.includes('flyer') && ['Entire series','This and following'].includes(item.fields.FlyerScope))){
     const version=await apps(context.env,{action:'admin.discovery.import',phase:'capabilities',items:[]});
+    if(!version.calendarPatterns && [...byId.values()].some(({item})=>{
+      const p=JSON.parse(item.fields.SeriesPlan||'{}');
+      return p.interval || p.weekdays || ['daily','yearly','weekdays'].includes(p.rule);
+    }))throw Error('Install DiscoveryInbox.gs and RecurringEvents.gs 7.5.1 and run Set up recurring events to use this repeat frequency.');
     if(!version.series)throw Error('Install the recurring event update and run Set up recurring events in the Index before importing this selection.');
   }
   for(const requested of body.items) {
@@ -77,7 +90,7 @@ async function importSelected(context,db,body) {
   }
   if(!claimed.length)return {results};
   let upstream;
-  try {upstream=await apps(context.env,{action:'admin.discovery.import',phase,items:claimed.map(item=>({id:item.id,kind:item.kind,fields:item.fields,
+  try {upstream=await apps(context.env,{action:'admin.discovery.import',phase,items:claimed.map(item=>({id:item.id,kind:item.kind,fields:importFields(item),
     eventId:item.eventId,changes:Object.fromEntries(item.selectedFields.map(key=>[key,correctionValue(key,item.changes[key],item.baseline?.fields?.timezone)])),baseline:item.baseline,
     discovery:item.discovery,sourceUrl:item.sourceUrl,listingUrl:item.listingUrl}))});}
   catch(error){upstream={results:claimed.map(item=>({id:item.id,error:error.message}))};}
@@ -174,7 +187,10 @@ export async function discoveryRequest(context,isTask=false) {
         result={phased:false,batchSize:5,optionalFlyer:false,notice:'Install the updated DiscoveryInbox.gs to enable batched imports and events without flyers. Using the current importer for this selection.'};
       }
     }
-    else if(action==='selected'&&!isTask)result={items:await selectedReviews(db)};
+    else if(action==='selected'&&!isTask) {
+      const excluded=body.applyExclusions===true ? await applyExclusions(db) : 0;
+      result={items:await selectedReviews(db),excluded};
+    }
     else if(action==='import'&&!isTask)result=await importSelected(context,db,body);
     else if(action==='publish'&&!isTask)result=await publish(context,db,body);
     else if(action==='listings'&&!isTask) {
@@ -199,7 +215,7 @@ export async function discoveryRequest(context,isTask=false) {
           JOIN discovery_aliases a ON a.alias=d.alias WHERE a.item_id=discovery_items.id
           AND (d.kind=discovery_items.kind OR d.decision IN ('WAIT','EXCLUDE'))
           AND (discovery_items.kind='event' OR d.item_id=discovery_items.id OR d.decision IN ('WAIT','EXCLUDE'))
-          ORDER BY d.updated_at DESC LIMIT 1),version=version+1,updated_at=? WHERE status IN ('pending','failed') AND json_extract(edits,'$.reviewId') IS NULL
+          ORDER BY d.updated_at DESC LIMIT 1),version=version+1,updated_at=? WHERE status IN ('pending','failed') AND json_extract(edits,'$.reviewId') IS NULL AND json_extract(edits,'$.excludeOnAdd') IS NULL
           AND NOT COALESCE(json_extract(result,'$.sheetSaved'),0)
           AND EXISTS(SELECT 1 FROM discovery_decisions d JOIN discovery_aliases a ON a.alias=d.alias
             WHERE a.item_id=discovery_items.id AND d.updated_at>discovery_items.updated_at)` ).bind(now()).run();

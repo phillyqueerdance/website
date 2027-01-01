@@ -29,7 +29,8 @@ test('owner-added correction fields persist independently of source recommendati
 });
 test('Exclude survives later staging; Wait restores the edition; different dates remain separate',async()=>{
   const db=sqliteD1(),first=await item(db);await saveItem(db,{id:first.id,version:first.version,decision:'EXCLUDE'});
-  await stage(db,[candidate()]);assert.equal((await listItems(db)).total,0);const excluded=(await listItems(db,{view:'excluded'})).items[0];
+  await stage(db,[candidate()]);assert.equal((await listItems(db)).total,1);
+  await store.applyExclusions(db);assert.equal((await listItems(db)).total,0);const excluded=(await listItems(db,{view:'excluded'})).items[0];
   await saveItem(db,{id:excluded.id,version:excluded.version,decision:'WAIT'});assert.equal((await listItems(db)).total,1);
   await item(db,{StartDate:'2099-12-20',EndDate:'2099-12-21'});assert.equal((await listItems(db)).total,2);
 });
@@ -59,7 +60,7 @@ test('task staging and lightweight state reads work without a Cloudflare account
   const read=await (await call('posts.read')).json();assert.equal(read.posts[0].caption,undefined);
 });
 test('legacy candidates and corrections retain stable edition and proposal identity',async()=>{
-  assert.equal(await candidateItem({title:'Excluded venue party',date:'2099-01-01',location:'The Ave Live'}),null);
+  for(const location of ['The Ave Live','The Ave','NOTO']) assert.equal((await candidateItem({title:'Dance party',date:'2099-01-01',location})).fields.Location,location);
   const row=await candidateItem({title:'Test',date:'2099-01-01',start:'21:00',end:'02:00',nextDay:true,location:'Venue',lineup:'One'});assert.equal(row.fields.EndDate,'2099-01-02');
   const correction=await correctionItem({date:'2099-01-01',title:'Test',venue:'Venue',correction:'New poster.\nProposed lineup: Named artist',public_url:'https://queerdancephilly.com/?event=TEST-010199'});assert.equal(correction.eventId,'TEST-010199');assert.equal(correction.changes.lineup,'Named artist');
 });
@@ -236,8 +237,11 @@ test('stale grouped saves cannot overwrite an existing decision or drop a new op
   const both=await Promise.all([saveCard(call,active,{decision:'WAIT'}),saveCard(call,active,{decision:'EXCLUDE'})]);
   assert.deepEqual(both.map(r=>r.status).sort(),[200,400]);
   const selected=both.find(r=>r.status===200).item;
-  assert.equal((await listItems(db,{view:selected.decision==='WAIT'?'all':'excluded'})).total,3);
+  assert.equal((await listItems(db)).total,3);
   const dismissed=await saveCard(call,selected,{decision:'EXCLUDE'});assert.equal(dismissed.status,200);
+  assert.equal((await get()).members.length,3);
+  assert.equal((await call('counts')).counts.excluding,1);
+  await call('selected',{applyExclusions:true});
   assert.equal(await get(),undefined);
   const hidden=await get('excluded');assert.equal(hidden.members.length,3);
   assert.equal((await saveCard(call,hidden,{decision:'WAIT'})).status,200);
@@ -290,4 +294,48 @@ test('a grouped card can keep its flyer, recover from a stale listing and publis
   await run('sheet');const done=await run('calendar');assert.equal(done.results[0].needsPublish,true);
   assert.deepEqual(calls.at(-1).items[0].changes,{description:'Alternate copy'});
   assert.equal(calls.at(-1).items[0].baseline.revision,'fresh');
+});
+
+test('exclude keeps page two intact through a refresh and finalizes only on Add, including exclusions alone',async()=>{
+  const db=sqliteD1(),call=ownerApi(db,()=>assert.fail('No Google calls'));
+  for(let i=0;i<30;i+=10)await stage(db,Array.from({length:10},(_,j)=>candidate({'Title (internal)':'Night '+(i+j),Event_URL:'https://www.instagram.com/p/night'+(i+j)+'/'})));
+  const page=async(offset,view='all')=>call('items',{offset,groupCorrections:true,view});
+  const original=(await page(25)).items.map(r=>r.id);
+  const [a,b]= (await page(0)).items;
+  const before=(await saveCard(call,a,{decision:'EXCLUDE'})).item;
+  await saveCard(call,b,{decision:'EXCLUDE'});
+  assert.equal((await page(0)).total,30);
+  assert.deepEqual((await page(25)).items.map(r=>r.id),original);
+  assert.deepEqual((await page(25,'new')).items.map(r=>r.id),original);
+  assert.equal((await call('counts')).counts.excluding,2);
+  await saveCard(call,before,{decision:'WAIT'});
+  assert.equal((await call('selected')).items.length,0);
+  assert.equal((await page(0)).total,30);
+  const applied=await call('selected',{applyExclusions:true});
+  assert.equal(applied.excluded,1);assert.equal(applied.items.length,0);
+  assert.equal((await page(0)).total,29);assert.equal((await page(0,'excluded')).total,1);
+  assert.equal((await call('selected',{applyExclusions:true})).excluded,0);
+});
+test('HOLD candidates, legacy records and partial field objects keep public copy and flyer evidence',async()=>{
+  const db=sqliteD1(),lead=await item(db,{Description:'  ',Lineup_Raw:'TBA',Review_notes:'HOLD: details need confirmation'});
+  assert.match(lead.fields.Description,/Test party/);
+  assert.doesNotMatch(lead.fields.Description,/TBA|HOLD|10 PM/i);
+  const c=await candidateItem({readiness:'HOLD',fields:candidate({Description:'HOLD: missing flyer',RawFlyerURL:''}).fields,description:'Bring your friends to Test party!',flyer_url:'https://example.org/schedule.jpg',flyerKind:'schedule'});
+  assert.equal(c.fields.Description,'Bring your friends to Test party!');assert.equal(c.fields.RawFlyerURL,'https://example.org/schedule.jpg');
+  const saved=await saveItem(db,{id:lead.id,version:lead.version,decision:'WAIT',patch:true,fields:{Description:'My description'}});
+  await stage(db,[candidate({Description:'',Lineup_Raw:'TBA'})]);
+  assert.equal((await listItems(db)).items[0].fields.Description,saved.item.fields.Description);
+});
+test('declining a flyer preserves the review and removes both image paths from the import',async()=>{
+  const db=sqliteD1(),requests=[];
+  const original=await item(db,{Flyer_URL:'https://drive.google.com/uc?id=abc',RawFlyerURL:'https://example.org/calendar',FlyerKind:'schedule'});
+  const call=ownerApi(db,async(_,body)=>{
+    requests.push(body);
+    return {ok:'yes',results:body.items.map(i=>({id:i.id,sheetSaved:true,needsCalendar:true}))};
+  });
+  const saved=await saveCard(call,original,{decision:'INCLUDE',fields:{ArtworkDecision:'none',FlyerScope:'No flyer'}});
+  assert.equal(saved.item.fields.Flyer_URL,original.fields.Flyer_URL);
+  await call('import',{phase:'sheet',items:(await call('selected')).items});
+  const f=requests[0].items[0].fields;
+  assert.equal(f.Flyer_URL,'');assert.equal(f.RawFlyerURL,'');assert.equal(f.FlyerScope,'No flyer');
 });

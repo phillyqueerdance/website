@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import {createHash} from 'node:crypto';
 import {sqliteD1} from './helpers/d1-sqlite.mjs';
-import {stage,saveItem,listItems} from '../functions/discovery-store.js';
+import {stage,saveItem,listItems,applyExclusions} from '../functions/discovery-store.js';
 import {pipelinePayload} from '../tools/discovery/pipeline-payload.mjs';
 import {flyerRecoveryAction} from '../functions/discovery-flyer-recovery.js';
 
@@ -124,6 +124,8 @@ test('same artwork on a changed source stays dismissed, second design and factua
   const first=await submit('one','https://instagram.com/p/A'),second=await submit('two','https://instagram.com/p/A');
   const v=(await listItems(db)).items.find(i=>i.id===first);
   await saveItem(db,{id:first,version:v.version,decision:'EXCLUDE',fields:{ArtworkDecision:'keep'}});
+  assert.equal((await listItems(db)).items.length,2);
+  await applyExclusions(db);
   assert.equal(await submit('one','https://instagram.com/p/B'),first);
   assert.deepEqual((await listItems(db)).items.map(x=>x.id),[second]);
   assert.equal(db._sql.prepare('SELECT count(*) n FROM discovery_decisions').get().n,1);
@@ -173,4 +175,37 @@ test('a pending event keeps the original flyer available after changing designs 
   const updated=await view();
   assert.equal(updated.fields.FlyerDesign,'B');
   assert.deepEqual(JSON.parse(updated.fields.FlyerOptions).map(x=>x.id).sort(),['A','B','C']);
+});
+
+test('a raw schedule stays selectable after a saved flyer is chosen and the card reloads',async()=>{
+  const db=sqliteD1(),raw='https://example.org/calendar',poster='https://drive.google.com/uc?id=poster';
+  const fields={'Title (internal)':'Test event',StartDate:'2099-01-02',RawFlyerURL:raw,
+    FlyerKind:'schedule',FlyerOptions:JSON.stringify([{id:'poster',url:poster,kind:'event'}])};
+  const {ids:[id]}=await stage(db,[{fields}]);
+  await saveItem(db,{id,version:1,decision:'WAIT',fields:{Flyer_URL:poster,RawFlyerURL:'',FlyerKind:'event',FlyerDesign:'poster'}});
+  const [row]=(await listItems(db)).items;
+  const choice=JSON.parse(row.fields.FlyerOptions).find(o=>o.url===raw);
+  assert.equal(choice?.kind,'schedule');
+  assert.equal(choice.saved,false);
+});
+
+test('Google-style frequencies match Calendar rules and previews including leap years and custom weeks',()=>{
+  const {g}=simulated();
+  const web={window:{}};
+  vm.runInNewContext(fs.readFileSync(new URL('../admin/recurring.js',import.meta.url),'utf8'),web);
+  const check=(first,p,expected,rule)=>{
+    const plan={...p,dates:[],skip:[],end:'count',count:expected.length};
+    assert.equal(g.qrsPlan_(plan,first,'ET','21:00').recurrence[0],'RRULE:'+rule+';COUNT='+expected.length);
+    assert.deepEqual(plain(g.qrsDates_(first,plan,expected.at(-1))),expected);
+    assert.deepEqual(plain(web.window.QDPSeries.dates(first,plan)),expected);
+  };
+  check('2027-01-16',{rule:'nth'},['2027-01-16','2027-02-20','2027-03-20'],'FREQ=MONTHLY;BYDAY=3SA');
+  check('2027-01-16',{rule:'nth',interval:2},['2027-01-16','2027-03-20','2027-05-15'],'FREQ=MONTHLY;BYDAY=3SA;INTERVAL=2');
+  check('2027-01-01',{rule:'weekdays'},['2027-01-01','2027-01-04','2027-01-05'],'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR');
+  check('2027-01-01',{rule:'daily'},['2027-01-01','2027-01-02'],'FREQ=DAILY');
+  check('2028-02-29',{rule:'yearly'},['2028-02-29','2032-02-29','2036-02-29'],'FREQ=YEARLY');
+  check('2027-01-01',{rule:'weekly',interval:2,weekdays:[5,6]},['2027-01-01','2027-01-02','2027-01-15','2027-01-16'],'FREQ=WEEKLY;INTERVAL=2;BYDAY=FR,SA;WKST=MO');
+  assert.throws(()=>g.qrsPlan_({rule:'weekly',weekdays:[6]},'2027-01-01','ET','21:00'),/first/);
+  assert.throws(()=>g.qrsPlan_({rule:'weekdays'},'2027-01-02','ET','21:00'),/weekday/);
+  assert.throws(()=>g.qrsPlan_({rule:'daily',interval:0},'2027-01-02','ET','21:00'),/interval/);
 });
